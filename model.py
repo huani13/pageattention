@@ -1,5 +1,9 @@
 """Qwen3 in plain PyTorch, with attention that reads a paged KV cache.
 
+Attention has two paths, and the engine picks one per group:
+    gather     copy each request's pages into one padded tensor, then call SDPA
+    in place   bring the queries to the pages instead, so no K/V is ever copied
+
 Shape letters used below:
     N   new tokens in this step, all requests packed back to back
     B   requests in an attention group
@@ -48,8 +52,8 @@ class PagedKVCache:
         shape = (
             cfg.num_hidden_layers,
             num_pages,
+            cfg.num_key_value_heads,  # before page_size, so (page, head) is a ready bmm batch
             page_size,
-            cfg.num_key_value_heads,
             cfg.head_dim,
         )
         self.k = torch.zeros(shape, device=device, dtype=dtype)
@@ -71,13 +75,26 @@ class Group:
 
 
 @dataclass
+class InPlaceGroup:
+    """Requests with 1 new token each, attending to pages [0 : H] of the pool in place.
+
+    Every page has at most one owner. Unowned pages in that range are masked out.
+    """
+
+    start: int
+    B: int
+    owner: torch.Tensor  # [H] which request (0..B-1) each page belongs to
+    mask: torch.Tensor  # [H, 1, 1, S] True = may attend
+
+
+@dataclass
 class Batch:
     tokens: torch.Tensor  # [N]
     positions: torch.Tensor  # [N] position of each token inside its own request
     write_page: torch.Tensor  # [N] page that receives this token's K/V
     write_offset: torch.Tensor  # [N] slot inside that page
     last: torch.Tensor  # [num requests] row of each request's last new token
-    groups: list[Group]
+    groups: list[Group | InPlaceGroup]
 
 
 def apply_rope(x, cos, sin):
@@ -100,18 +117,21 @@ class Attention(nn.Module):
         self.k_norm = nn.RMSNorm(self.D, eps=cfg.rms_norm_eps)
 
     def forward(self, x, batch, k_pool, v_pool, cos, sin):
-        # k_pool / v_pool: this layer's pages, [num_pages, S, kv_heads, D]
+        # k_pool / v_pool: this layer's pages, [num_pages, kv_heads, S, D]
         q = self.q_norm(self.q_proj(x).unflatten(-1, (self.q_heads, self.D)))
         k = self.k_norm(self.k_proj(x).unflatten(-1, (self.kv_heads, self.D)))
         v = self.v_proj(x).unflatten(-1, (self.kv_heads, self.D))
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
         # 1. Write the new K/V into its pages.
-        k_pool[batch.write_page, batch.write_offset] = k
-        v_pool[batch.write_page, batch.write_offset] = v
+        k_pool[batch.write_page, :, batch.write_offset] = k
+        v_pool[batch.write_page, :, batch.write_offset] = v
 
         # 2. Attend, one group at a time.
-        outs = [self.attend(q, g, k_pool, v_pool) for g in batch.groups]
+        outs = []
+        for g in batch.groups:
+            attend = self.attend_in_place if isinstance(g, InPlaceGroup) else self.attend
+            outs.append(attend(q, g, k_pool, v_pool))
         return self.o_proj(torch.cat(outs))
 
     def attend(self, q, g, k_pool, v_pool):
@@ -122,10 +142,41 @@ class Attention(nn.Module):
         return out.transpose(1, 2).flatten(2).flatten(0, 1)  # [B * T, q_heads * D]
 
     def gather(self, pool, page_table):
-        # This copy is the price of pure PyTorch. FlashInfer reads pages in place.
-        x = pool[page_table]  # [B, P, S, kv_heads, D]
-        x = x.flatten(1, 2).transpose(1, 2)  # [B, kv_heads, P * S, D]
+        x = pool[page_table]  # [B, P, kv_heads, S, D]
+        x = x.transpose(1, 2).flatten(2, 3)  # [B, kv_heads, P * S, D]
         return x.repeat_interleave(self.q_heads // self.kv_heads, dim=1)
+
+    def attend_in_place(self, q, g, k_pool, v_pool):
+        """Attention without copying K/V: score every page, then merge per request.
+
+        R = q_heads / kv_heads, the query heads that share one K/V head.
+        """
+        H, S = len(g.owner), k_pool.shape[2]
+        R = self.q_heads // self.kv_heads
+        # Softmax needs more precision than bfloat16.
+        wide = torch.promote_types(q.dtype, torch.float32)
+        k = k_pool[:H].flatten(0, 1)  # [H * kv_heads, S, D], a view
+        v = v_pool[:H].flatten(0, 1)
+
+        # Send each request's query to all of its pages, and score them.
+        q = q[g.start : g.start + g.B].unflatten(1, (self.kv_heads, R))  # [B, kv_heads, R, D]
+        q = q[g.owner].flatten(0, 1)  # [H * kv_heads, R, D]
+        scores = torch.bmm(q, k.transpose(1, 2)).to(wide) / self.D**0.5
+        scores = scores.view(H, self.kv_heads, R, S).masked_fill(~g.mask, float("-inf"))
+
+        # Softmax over all pages of a request: subtract its max, exp, divide by its sum.
+        merged = (g.B, self.kv_heads, R)
+        index = g.owner[:, None, None].expand(H, self.kv_heads, R)
+        top = scores.new_full(merged, float("-inf"))
+        top.scatter_reduce_(0, index, scores.amax(-1), "amax")
+        weights = (scores - top[g.owner].unsqueeze(-1)).exp()
+        total = scores.new_zeros(merged).index_add_(0, g.owner, weights.sum(-1))
+
+        # Weighted sum of V inside each page, then add up the pages of each request.
+        out = torch.bmm(weights.to(v.dtype).flatten(0, 1), v).to(wide)
+        out = out.view(H, self.kv_heads, R, self.D)
+        out = out.new_zeros(*merged, self.D).index_add_(0, g.owner, out)
+        return (out / total.unsqueeze(-1)).to(v.dtype).flatten(1)  # [B, q_heads * D]
 
 
 class MLP(nn.Module):

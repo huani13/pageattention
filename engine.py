@@ -7,12 +7,13 @@ Every step():
     4. update    append new tokens, free the pages of finished requests
 """
 
+import heapq
 from collections import deque
 from dataclasses import dataclass, field
 
 import torch
 
-from model import Batch, Group, PagedKVCache
+from model import Batch, Group, InPlaceGroup, PagedKVCache
 
 
 @dataclass
@@ -34,11 +35,12 @@ class Engine:
     def __init__(
         self,
         model,
-        num_pages=2048,
-        page_size=16,
+        num_pages=512,
+        page_size=64,
         token_budget=512,
         max_running=64,
         stop_ids=(),
+        in_place_min_tokens=12288,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
@@ -51,8 +53,13 @@ class Engine:
         self.token_budget = token_budget
         self.max_running = max_running
         self.stop_ids = set(stop_ids)
+        # Decode in place once gathering would copy at least this many token slots.
+        # Below that, the fixed cost of the in-place path is not worth it.
+        self.in_place_min_tokens = in_place_min_tokens
 
-        self.free_pages = deque(range(num_pages))
+        # A heap, so we always hand out the lowest free page. In-place attention
+        # scans the pool from page 0, so used pages should stay packed at the front.
+        self.free_pages = list(range(num_pages))
         self.waiting = deque()
         self.running = []  # oldest first
         self.num_preemptions = 0
@@ -101,7 +108,7 @@ class Engine:
             if need + len(self.running) > len(self.free_pages):
                 break
             self.waiting.popleft()
-            req.pages = [self.free_pages.popleft() for _ in range(need)]
+            req.pages = [heapq.heappop(self.free_pages) for _ in range(need)]
             self.running.append(req)
 
     def schedule(self):
@@ -139,7 +146,7 @@ class Engine:
             self.preempt(victim)
             if victim is req:
                 return False
-        req.pages.append(self.free_pages.popleft())
+        req.pages.append(heapq.heappop(self.free_pages))
         return True
 
     def preempt(self, req):
@@ -151,7 +158,8 @@ class Engine:
 
     def release(self, req):
         self.running.remove(req)
-        self.free_pages.extend(req.pages)
+        for page in req.pages:
+            heapq.heappush(self.free_pages, page)
         req.pages = []
 
     # ---------------------------------------------------------------- forward
@@ -176,7 +184,11 @@ class Engine:
         singles = [req for req, n in scheduled if n == 1]
         groups = []
         if singles:
-            groups.append(self.build_group(0, singles, 1, positions))
+            longest = max(self.pages_for(req.num_computed + 1) for req in singles)
+            if len(singles) * longest * S >= self.in_place_min_tokens:
+                groups.append(self.build_in_place_group(0, singles))
+            else:
+                groups.append(self.build_group(0, singles, 1, positions))
         start = len(singles)
         for req, n in scheduled[len(singles) :]:
             groups.append(self.build_group(start, [req], n, positions))
@@ -202,6 +214,22 @@ class Engine:
         pos = positions[start : start + len(reqs) * T].view(len(reqs), 1, T, 1)
         mask = torch.arange(P * self.page_size, device=self.device) <= pos
         return Group(start, len(reqs), T, table, mask)
+
+    def build_in_place_group(self, start, reqs):
+        S = self.page_size
+        lengths = [r.num_computed + 1 for r in reqs]  # including the new token
+        used = [r.pages[: self.pages_for(n)] for r, n in zip(reqs, lengths)]
+        H = max(map(max, used)) + 1
+        # Pages of nobody in this group keep 0 filled slots, so the mask hides them.
+        owner, filled = [0] * H, [0] * H
+        for i, (pages, n) in enumerate(zip(used, lengths)):
+            for j, page in enumerate(pages):
+                owner[page] = i
+                filled[page] = min(S, n - j * S)
+        owner = torch.tensor(owner, device=self.device)
+        filled = torch.tensor(filled, device=self.device)
+        mask = torch.arange(S, device=self.device) < filled.view(H, 1, 1, 1)
+        return InPlaceGroup(start, len(reqs), owner, mask)
 
     def update(self, scheduled, next_tokens):
         events = []
