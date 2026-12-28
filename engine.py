@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 
 import torch
 
-from model import Batch, Group, InPlaceGroup, PagedKVCache
+from model import Batch, FlexGroup, Group, InPlaceGroup, PagedKVCache
+
+# Query block sizes for FlexAttention. Prefill is padded to a multiple of its block.
+DECODE_Q_BLOCK = 16
+PREFILL_Q_BLOCK = 64
 
 
 @dataclass
@@ -41,13 +45,18 @@ class Engine:
         max_running=64,
         stop_ids=(),
         in_place_min_tokens=12288,
+        flex=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
+        if flex and (page_size < 16 or page_size & (page_size - 1)):
+            raise ValueError("FlexAttention needs a page_size that is a power of 2, at least 16")
         weight = model.embed_tokens.weight
         self.model = model
         self.device = weight.device
-        self.cache = PagedKVCache(model.cfg, num_pages, page_size, weight.device, weight.dtype)
+        self.cache = PagedKVCache(
+            model.cfg, num_pages, page_size, weight.device, weight.dtype, token_major=flex
+        )
         self.num_pages = num_pages
         self.page_size = page_size
         self.token_budget = token_budget
@@ -56,6 +65,8 @@ class Engine:
         # Decode in place once gathering would copy at least this many token slots.
         # Below that, the fixed cost of the in-place path is not worth it.
         self.in_place_min_tokens = in_place_min_tokens
+        # Use FlexAttention for everything, instead of the other two paths.
+        self.flex = flex
 
         # A heap, so we always hand out the lowest free page. In-place attention
         # scans the pool from page 0, so used pages should stay packed at the front.
@@ -180,19 +191,27 @@ class Engine:
 
         positions = tensor(positions)
 
-        # All single-token requests share one group; each longer chunk gets its own.
+        # All single-token requests share one group; each longer chunk gets its own
+        # (or, with FlexAttention, they share one too).
         singles = [req for req, n in scheduled if n == 1]
         groups = []
-        if singles:
+        if self.flex:
+            if singles:
+                groups.append(self.build_flex_group(0, scheduled[: len(singles)], decode=True))
+            if len(singles) < len(scheduled):
+                chunks = scheduled[len(singles) :]
+                groups.append(self.build_flex_group(len(singles), chunks, decode=False))
+        elif singles:
             longest = max(self.pages_for(req.num_computed + 1) for req in singles)
             if len(singles) * longest * S >= self.in_place_min_tokens:
                 groups.append(self.build_in_place_group(0, singles))
             else:
                 groups.append(self.build_group(0, singles, 1, positions))
-        start = len(singles)
-        for req, n in scheduled[len(singles) :]:
-            groups.append(self.build_group(start, [req], n, positions))
-            start += n
+        if not self.flex:
+            start = len(singles)
+            for req, n in scheduled[len(singles) :]:
+                groups.append(self.build_group(start, [req], n, positions))
+                start += n
 
         return Batch(
             tokens=tensor(tokens),
@@ -230,6 +249,54 @@ class Engine:
         filled = torch.tensor(filled, device=self.device)
         mask = torch.arange(S, device=self.device) < filled.view(H, 1, 1, 1)
         return InPlaceGroup(start, len(reqs), owner, mask)
+
+    def build_flex_group(self, start, scheduled, decode):
+        S = self.page_size
+        owner, first_pos = [-1] * self.num_pages, [0] * self.num_pages
+        q_req, q_pos, used = [], [], []
+        for i, (req, n) in enumerate(scheduled):
+            end = req.num_computed + n
+            used.append(req.pages[: self.pages_for(end)])
+            for j, page in enumerate(used[i]):
+                owner[page], first_pos[page] = i, j * S
+            q_req += [i] * n
+            q_pos += range(req.num_computed, end)
+
+        # Every new shape compiles a new kernel, so round up to a power of 2.
+        n = len(q_req)
+        Q = DECODE_Q_BLOCK if decode else PREFILL_Q_BLOCK
+        padded = 1 if decode else Q
+        while padded < n:
+            padded *= 2
+        R, T = (padded, 1) if decode else (1, padded)
+
+        # One page list per row (decode) or per block of Q tokens (prefill).
+        # Lists of pure padding stay empty.
+        per_list = 1 if decode else Q
+        num_lists = padded // per_list
+        num_pages = torch.zeros(num_lists, dtype=torch.int32)
+        # As wide as the pool, so that longer requests don't change the shape.
+        pages = torch.zeros(num_lists, self.num_pages, dtype=torch.int32)
+        for row, first in enumerate(range(0, n, per_list)):
+            reqs = dict.fromkeys(q_req[first : first + per_list])  # unique, in order
+            visit = [page for i in reqs for page in used[i]]
+            num_pages[row] = len(visit)
+            pages[row, : len(visit)] = torch.tensor(visit)
+
+        def tensor(x):
+            return torch.tensor(x, device=self.device)
+
+        return FlexGroup(
+            start=start,
+            n=n,
+            q_block=Q,
+            num_pages=num_pages.to(self.device).view(R, 1, -1),
+            pages=pages.to(self.device).view(R, 1, -1, self.num_pages),
+            q_req=tensor(q_req + [-2] * (padded - n)).view(R, T),  # -2 owns no page
+            q_pos=tensor(q_pos + [0] * (padded - n)).view(R, T),
+            owner=tensor(owner),
+            first_pos=tensor(first_pos),
+        )
 
     def update(self, scheduled, next_tokens):
         events = []

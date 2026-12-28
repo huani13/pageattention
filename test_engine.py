@@ -4,6 +4,7 @@
     pytest test_engine.py
 """
 
+import copy
 import functools
 import random
 
@@ -24,7 +25,7 @@ def models(tmp_path_factory):
             hidden_size=48,
             intermediate_size=96,
             num_hidden_layers=3,
-            num_attention_heads=6,
+            num_attention_heads=4,  # 2 per K/V head: the flex decode kernel needs a power of 2
             num_key_value_heads=2,
             head_dim=16,
             max_position_embeddings=512,
@@ -54,18 +55,60 @@ SETTINGS = {
     "one_token_pages": dict(page_size=1, num_pages=600),
     "big_pages": dict(page_size=128, num_pages=16),
     "preemption": dict(page_size=4, num_pages=30, token_budget=16, max_running=8),
+    "in_place": dict(in_place_min_tokens=0),
+    "flex": dict(flex=True),
+    "flex_small_chunks": dict(flex=True, page_size=16, token_budget=40, max_running=5),
+    "flex_preemption": dict(flex=True, page_size=16, num_pages=6, max_running=8),
 }
 
 
 @pytest.mark.parametrize("name", SETTINGS)
 def test_matches_reference(models, name):
     reference, model = models
+    check_against_reference(reference, model, SETTINGS[name], "preemption" in name)
+
+
+# Compiled FlexAttention has code of its own, which only runs on a GPU: page lists
+# and generated kernels. Inductor doesn't support float64 there, hence float32.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("name", [name for name in SETTINGS if name.startswith("flex")])
+def test_compiled_flex_matches_reference(models, name):
+    reference, model = models
+    model = copy.deepcopy(model).to("cuda", torch.float32)
+    check_against_reference(reference, model, SETTINGS[name], "preemption" in name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_flex_decode_uses_the_decode_kernel(models, monkeypatch):
+    """PyTorch falls back to its general kernel without telling us, so spy on its choice."""
+    from torch._inductor.kernel.flex import flex_attention as lowering
+
+    choices, decide = [], lowering._use_flex_decoding
+
+    def spy(query, *args):
+        decode_kernel = decide(query, *args)
+        choices.append((int(query.get_size()[2]) == 1, decode_kernel))
+        return decode_kernel
+
+    monkeypatch.setattr(lowering, "_use_flex_decoding", spy)
+    monkeypatch.setattr(torch._inductor.config, "fx_graph_cache", False)
+    torch._dynamo.reset()  # forget kernels compiled by earlier tests
+    engine = Engine(copy.deepcopy(models[1]).to("cuda", torch.float32), flex=True)
+    for _ in range(3):
+        engine.add_request([1, 2, 3, 4, 5], 4)
+    while engine.has_work():
+        engine.step()
+    # (is it decode, did it get the decode kernel)
+    assert set(choices) == {(True, True), (False, False)}
+
+
+def check_against_reference(reference, model, settings, expect_preemption):
     rng = random.Random(1)
     jobs = [
         ([rng.randrange(199) for _ in range(rng.choice([1, 2, 7, 16, 17, 33, 60]))], rng.randint(1, 30))
         for _ in range(14)
     ]
-    engine = Engine(model, **SETTINGS[name])
+    engine = Engine(model, **settings)
 
     outputs, pending = {}, list(jobs)
     while pending or engine.has_work():
@@ -81,8 +124,37 @@ def test_matches_reference(models, name):
 
     for (prompt, max_tokens), output in zip(jobs, outputs.values()):
         assert output == expected_output(reference, tuple(prompt), max_tokens)
-    if name == "preemption":
+    if expect_preemption:
         assert engine.num_preemptions > 0
+
+
+def test_flex_page_lists_cover_the_mask(models, monkeypatch):
+    """On CPU the page lists are ignored, so check them against the mask directly."""
+    engine = Engine(models[1], flex=True, page_size=16, num_pages=40, token_budget=100)
+    S, build, kinds = engine.page_size, engine.build_flex_group, set()
+
+    def checked_build(start, scheduled, decode):
+        g = build(start, scheduled, decode)
+        kinds.add(decode)
+        slots = torch.arange(engine.num_pages * S)
+        page = slots // S
+        mask = g.owner[page] == g.q_req[..., None]  # [R, T, pool tokens]
+        mask &= g.first_pos[page] + slots % S <= g.q_pos[..., None]
+        # Each real query sees exactly its own past, the token itself included.
+        assert mask.sum(-1).flatten()[: g.n].tolist() == (g.q_pos.flatten()[: g.n] + 1).tolist()
+        for r, t in mask.any(-1).nonzero().tolist():
+            block = t // g.q_block
+            visited = g.pages[r, 0, block, : g.num_pages[r, 0, block]].tolist()
+            assert len(set(visited)) == len(visited)  # a page listed twice counts twice
+            assert set(page[mask[r, t]].tolist()) <= set(visited)
+        return g
+
+    monkeypatch.setattr(engine, "build_flex_group", checked_build)
+    for n in (5, 70, 33, 16, 130, 1):
+        engine.add_request(list(range(n)), 20)
+    while engine.has_work():
+        engine.step()
+    assert kinds == {True, False}
 
 
 def test_stop_token(models):

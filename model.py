@@ -1,8 +1,9 @@
 """Qwen3 in plain PyTorch, with attention that reads a paged KV cache.
 
-Attention has two paths, and the engine picks one per group:
+Attention has three paths, and the engine picks one per group:
     gather     copy each request's pages into one padded tensor, then call SDPA
     in place   bring the queries to the pages instead, so no K/V is ever copied
+    flex       FlexAttention: compile a kernel that walks each request's page list
 
 Shape letters used below:
     N   new tokens in this step, all requests packed back to back
@@ -20,6 +21,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 
 @dataclass
@@ -45,19 +47,25 @@ class Config:
 
 
 class PagedKVCache:
-    """One big pool of pages. Any page can belong to any request."""
+    """One big pool of pages. Any page can belong to any request.
 
-    def __init__(self, cfg, num_pages, page_size, device, dtype):
+    k and v are always indexed [layer, page, kv_head, slot, D]. token_major only
+    changes the order in memory: slots before heads, so that all pages together
+    are one long run of tokens. FlexAttention needs that to read the pool uncopied.
+    """
+
+    def __init__(self, cfg, num_pages, page_size, device, dtype, token_major=False):
         self.page_size = page_size
-        shape = (
-            cfg.num_hidden_layers,
-            num_pages,
-            cfg.num_key_value_heads,  # before page_size, so (page, head) is a ready bmm batch
-            page_size,
-            cfg.head_dim,
-        )
-        self.k = torch.zeros(shape, device=device, dtype=dtype)
-        self.v = torch.zeros(shape, device=device, dtype=dtype)
+        L, heads, D = cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.head_dim
+
+        def pool():
+            if token_major:
+                shape = (L, num_pages, page_size, heads, D)
+                return torch.zeros(shape, device=device, dtype=dtype).transpose(2, 3)
+            # Heads first, so (page, head) is a ready bmm batch for the in-place path.
+            return torch.zeros((L, num_pages, heads, page_size, D), device=device, dtype=dtype)
+
+        self.k, self.v = pool(), pool()
 
 
 @dataclass
@@ -88,19 +96,80 @@ class InPlaceGroup:
 
 
 @dataclass
+class FlexGroup:
+    """Requests attended with FlexAttention, laid out as R rows of T query tokens.
+
+        decode    R = requests (padded), T = 1: each row has its own page list
+        prefill   R = 1, T = all prompt tokens (padded), packed back to back
+
+    The page lists say which pages the kernel visits. They work on blocks of Q
+    queries, so a block that straddles two requests visits the pages of both. The
+    exact rule (own pages, own past) comes from the four tensors below them.
+    """
+
+    start: int
+    n: int  # real tokens. The other R * T - n are padding, and their output is dropped
+    q_block: int  # Q
+    num_pages: torch.Tensor  # [R, 1, T / Q] length of each page list
+    pages: torch.Tensor  # [R, 1, T / Q, pool pages] the page lists, padded with 0
+    q_req: torch.Tensor  # [R, T] which request each query belongs to
+    q_pos: torch.Tensor  # [R, T] its position in that request
+    owner: torch.Tensor  # [pool pages] which request owns each page, -1 = nobody
+    first_pos: torch.Tensor  # [pool pages] position held by each page's slot 0
+
+
+@dataclass
 class Batch:
     tokens: torch.Tensor  # [N]
     positions: torch.Tensor  # [N] position of each token inside its own request
     write_page: torch.Tensor  # [N] page that receives this token's K/V
     write_offset: torch.Tensor  # [N] slot inside that page
     last: torch.Tensor  # [num requests] row of each request's last new token
-    groups: list[Group | InPlaceGroup]
+    groups: list[Group | InPlaceGroup | FlexGroup]
 
 
 def apply_rope(x, cos, sin):
     # x: [N, heads, D], cos/sin: [N, 1, D / 2]
     a, b = x.chunk(2, dim=-1)
     return torch.cat((a * cos - b * sin, a * sin + b * cos), dim=-1)
+
+
+def flex_paged_attention(
+    q, k, v, num_pages, pages, q_req, q_pos, owner, first_pos, page_size, q_block
+):
+    """q: [R, q_heads, T, D], k/v: [1, kv_heads, pool tokens, D]. Returns q's shape."""
+
+    # Compiled into the kernel. kv_idx is a token's place in the pool, not in its request.
+    def mask_mod(b, h, q_idx, kv_idx):
+        page = kv_idx // page_size
+        mine = owner[page] == q_req[b, q_idx]
+        return mine & (first_pos[page] + kv_idx % page_size <= q_pos[b, q_idx])
+
+    block_mask = BlockMask.from_kv_blocks(
+        num_pages,
+        pages,
+        BLOCK_SIZE=(q_block, page_size),
+        mask_mod=mask_mod,
+        seq_lengths=(q.shape[2], k.shape[2]),
+        compute_q_blocks=False,  # only the backward pass needs them
+    )
+    options = None
+    if q.shape[2] > 1:
+        # Keep prefill on the general kernel, and its tiles inside our blocks.
+        options = {
+            "FORCE_USE_FLEX_ATTENTION": True,
+            "BLOCK_M": q_block,
+            "BLOCK_N": min(page_size, 64),
+        }
+    return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=True, kernel_options=options)
+
+
+# dynamic=False: a new shape compiles a new kernel. Left to itself, PyTorch would
+# make the batch size dynamic after its first change, and FlexAttention only uses
+# its fast decode kernel when the batch size is a constant. The engine pads to a
+# few fixed shapes, but still more than the default limit of 8 recompiles.
+torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 64)
+compiled_flex_paged_attention = torch.compile(flex_paged_attention, dynamic=False, fullgraph=True)
 
 
 class Attention(nn.Module):
@@ -129,9 +198,9 @@ class Attention(nn.Module):
 
         # 2. Attend, one group at a time.
         outs = []
+        paths = {Group: self.attend, InPlaceGroup: self.attend_in_place, FlexGroup: self.attend_flex}
         for g in batch.groups:
-            attend = self.attend_in_place if isinstance(g, InPlaceGroup) else self.attend
-            outs.append(attend(q, g, k_pool, v_pool))
+            outs.append(paths[type(g)](q, g, k_pool, v_pool))
         return self.o_proj(torch.cat(outs))
 
     def attend(self, q, g, k_pool, v_pool):
@@ -177,6 +246,26 @@ class Attention(nn.Module):
         out = out.view(H, self.kv_heads, R, self.D)
         out = out.new_zeros(*merged, self.D).index_add_(0, g.owner, out)
         return (out / total.unsqueeze(-1)).to(v.dtype).flatten(1)  # [B, q_heads * D]
+
+    def attend_flex(self, q, g, k_pool, v_pool):
+        R, T = g.q_req.shape
+        q = q[g.start : g.start + g.n]
+        q = F.pad(q, (0, 0, 0, 0, 0, R * T - g.n))  # pad the token dimension
+        q = q.unflatten(0, (R, T)).transpose(1, 2)  # [R, q_heads, T, D]
+        # The whole pool as one sequence, shared by every row. A view: .view() would
+        # raise if the pool were not token_major.
+        k, v = (
+            pool.transpose(1, 2).view(1, -1, self.kv_heads, self.D).transpose(1, 2)
+            for pool in (k_pool, v_pool)
+        )
+        # The kernel only exists compiled. Uncompiled, PyTorch scores the whole pool
+        # and uses nothing but mask_mod: slow, but good enough to test the mask on CPU.
+        attention = compiled_flex_paged_attention if q.is_cuda else flex_paged_attention
+        out = attention(
+            q, k, v, g.num_pages, g.pages, g.q_req, g.q_pos, g.owner, g.first_pos,
+            k_pool.shape[2], g.q_block,
+        )
+        return out.transpose(1, 2).flatten(2).flatten(0, 1)[: g.n]  # [n, q_heads * D]
 
 
 class MLP(nn.Module):
