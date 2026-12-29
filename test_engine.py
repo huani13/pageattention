@@ -4,6 +4,7 @@
     pytest test_engine.py
 """
 
+import copy
 import functools
 import random
 
@@ -12,6 +13,7 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from engine import Engine
+from graphs import round_up
 from model import Qwen3
 
 
@@ -54,12 +56,25 @@ SETTINGS = {
     "one_token_pages": dict(page_size=1, num_pages=600),
     "big_pages": dict(page_size=128, num_pages=16),
     "preemption": dict(page_size=4, num_pages=30, token_budget=16, max_running=8),
+    "graphs": dict(graphs=True),
+    "graphs_preemption": dict(graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8),
 }
 
 
 @pytest.mark.parametrize("name", SETTINGS)
 def test_matches_reference(models, name):
+    check_against_reference(*models, name)
+
+
+# Real CUDA graphs, kernels and memory. float32 is what every GPU kernel supports.
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("name", SETTINGS)
+def test_matches_reference_on_gpu(models, name):
     reference, model = models
+    check_against_reference(reference, copy.deepcopy(model).to("cuda", torch.float32), name)
+
+
+def check_against_reference(reference, model, name):
     rng = random.Random(1)
     jobs = [
         ([rng.randrange(199) for _ in range(rng.choice([1, 2, 7, 16, 17, 33, 60]))], rng.randint(1, 30))
@@ -81,8 +96,16 @@ def test_matches_reference(models, name):
 
     for (prompt, max_tokens), output in zip(jobs, outputs.values()):
         assert output == expected_output(reference, tuple(prompt), max_tokens)
-    if name == "preemption":
+    if "preemption" in name:
         assert engine.num_preemptions > 0
+    if engine.graphs:
+        assert len(engine.graphs.graphs) > 1  # several shapes, recorded and replayed
+
+
+def test_round_up():
+    sizes = [round_up(n) for n in range(1, 2000)]
+    assert all(n <= size < n * 1.25 for n, size in enumerate(sizes, 1))
+    assert sorted(set(sizes))[:14] == [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]
 
 
 def test_stop_token(models):

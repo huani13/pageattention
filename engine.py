@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from graphs import DecodeGraphs
 from model import Batch, Group, PagedKVCache
 
 
@@ -39,13 +40,16 @@ class Engine:
         token_budget=512,
         max_running=64,
         stop_ids=(),
+        graphs=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
         weight = model.embed_tokens.weight
         self.model = model
         self.device = weight.device
-        self.cache = PagedKVCache(model.cfg, num_pages, page_size, weight.device, weight.dtype)
+        # One extra page that no request ever gets, for the padding rows of CUDA graphs.
+        self.cache = PagedKVCache(model.cfg, num_pages + 1, page_size, weight.device, weight.dtype)
+        self.graphs = DecodeGraphs(model, self.cache, dummy_page=num_pages) if graphs else None
         self.num_pages = num_pages
         self.page_size = page_size
         self.token_budget = token_budget
@@ -83,8 +87,7 @@ class Engine:
         scheduled = self.schedule()
         if not scheduled:
             return []
-        logits = self.model(self.build_batch(scheduled), self.cache)
-        return self.update(scheduled, logits.argmax(-1).tolist())
+        return self.update(scheduled, self.forward(scheduled).tolist())
 
     # ------------------------------------------------------------- scheduling
 
@@ -155,6 +158,18 @@ class Engine:
         req.pages = []
 
     # ---------------------------------------------------------------- forward
+
+    def forward(self, scheduled):
+        """Returns the next token of every scheduled request, on the GPU."""
+        # Prefill chunks come in too many shapes to record. A step with any runs normally.
+        if self.graphs and all(n == 1 for _, n in scheduled):
+            return self.graphs.run([self.decode_row(req) for req, _ in scheduled])
+        return self.model(self.build_batch(scheduled), self.cache).argmax(-1)
+
+    def decode_row(self, req):
+        """One request's input for DecodeGraphs.run."""
+        pos, S = req.num_computed, self.page_size
+        return [req.tokens[pos], pos, req.pages[pos // S], pos % S, *req.pages[: self.pages_for(pos + 1)]]
 
     def build_batch(self, scheduled):
         S = self.page_size
