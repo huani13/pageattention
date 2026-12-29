@@ -27,6 +27,16 @@ def round_up(n):
     return -(-n // step) * step
 
 
+def to_device(x, device):
+    """A tensor from a list, without waiting for the GPU.
+
+    A normal copy to the GPU first waits for all work queued there, which would undo
+    the overlap. From pinned memory, the copy can be queued like any other work.
+    """
+    x = torch.tensor(x)
+    return x.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else x
+
+
 @dataclass
 class Graph:
     inputs: torch.Tensor  # [B, 4 + P], see DecodeGraphs.run
@@ -45,10 +55,11 @@ class DecodeGraphs:
         # One memory pool for all graphs, which is safe because they never run at once.
         self.pool = torch.cuda.graph_pool_handle() if self.device.type == "cuda" else None
 
-    def run(self, rows):
+    def run(self, rows, unknown=None):
         """Decode one token per request. Returns the next tokens, [num requests].
 
         A row is [token, position, write_page, write_offset, *page table of the request].
+        unknown: (rows, tokens), input tokens that only the GPU knows so far.
         """
         B = round_up(len(rows))
         P = round_up(max(map(len, rows)) - 4)
@@ -58,7 +69,9 @@ class DecodeGraphs:
 
         padded = [row + [self.dummy_page] * (4 + P - len(row)) for row in rows]
         padded += [self.padding_row(P)] * (B - len(rows))
-        graph.inputs.copy_(torch.tensor(padded))
+        graph.inputs.copy_(to_device(padded, self.device))
+        if unknown:
+            graph.inputs[unknown[0], 0] = unknown[1]
         graph.replay()
         return graph.next_tokens[: len(rows)]
 

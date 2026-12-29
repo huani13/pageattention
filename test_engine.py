@@ -58,6 +58,12 @@ SETTINGS = {
     "preemption": dict(page_size=4, num_pages=30, token_budget=16, max_running=8),
     "graphs": dict(graphs=True),
     "graphs_preemption": dict(graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8),
+    "overlap": dict(overlap=True),
+    "overlap_preemption": dict(overlap=True, page_size=4, num_pages=30, token_budget=16, max_running=8),
+    "overlap_graphs": dict(overlap=True, graphs=True, token_budget=8, max_running=4),
+    "overlap_graphs_preemption": dict(
+        overlap=True, graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8
+    ),
 }
 
 
@@ -108,17 +114,54 @@ def test_round_up():
     assert sorted(set(sizes))[:14] == [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]
 
 
-def test_stop_token(models):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_stop_token(models, overlap):
     reference, model = models
     prompt = [5, 6, 7]
     expected = expected_output(reference, tuple(prompt), 20)
     stop = expected[-1]
-    engine = Engine(model, stop_ids=[stop])
+    engine = Engine(model, stop_ids=[stop], overlap=overlap)
     engine.add_request(prompt, 20)
     output = []
     while engine.has_work():
         output += [token for _, token, _ in engine.step()]
     assert output == expected[: expected.index(stop) + 1]
+    assert len(engine.free_pages) == engine.num_pages
+
+
+def test_overlap_stops_and_preemptions(models, monkeypatch):
+    """Stop tokens show up one step late, also for requests that were just preempted."""
+    reference, model = models
+    launched_too_far = finished_while_waiting = 0
+    release = Engine.release
+
+    def spy(engine, req):
+        nonlocal finished_while_waiting
+        finished_while_waiting += req in engine.waiting
+        release(engine, req)
+
+    monkeypatch.setattr(Engine, "release", spy)
+    for seed in range(30):
+        rng = random.Random(seed)
+        prompts = [[rng.randrange(199) for _ in range(rng.randint(1, 12))] for _ in range(8)]
+        stop_ids = set(range(seed, 199, 15))
+        engine = Engine(
+            model, page_size=2, num_pages=20, token_budget=16, max_running=8,
+            stop_ids=stop_ids, graphs=seed % 2 == 0, overlap=True,
+        )  # fmt: skip
+        outputs = {engine.add_request(p, 14): [] for p in prompts}
+        while engine.has_work():
+            for req_id, token, _ in engine.step():
+                outputs[req_id].append(token)
+            if engine.in_flight:
+                launched_too_far += any(req.finished for req, _, _ in engine.in_flight.new_tokens)
+        assert sorted(engine.free_pages) == list(range(engine.num_pages))
+        for prompt, output in zip(prompts, outputs.values()):
+            expected = expected_output(reference, tuple(prompt), 14)
+            end = next((i for i, t in enumerate(expected, 1) if t in stop_ids), 14)
+            assert output == expected[:end]
+    # Both rare cases really happened.
+    assert launched_too_far > 0 and finished_while_waiting > 0
 
 
 def test_rejects_request_that_can_never_fit(models):

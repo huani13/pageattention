@@ -5,6 +5,12 @@ Every step():
     2. schedule  all decodes first, then prefill chunks with the leftover token budget
     3. forward   one packed forward pass for everything scheduled
     4. update    append new tokens, free the pages of finished requests
+
+With overlap=True, step N + 1 does 1 to 3 before step N does 4. The GPU then always has
+its next step queued, instead of idling while Python prepares it. The catch is that step
+N + 1 is built before anyone has seen the tokens of step N. So 3 appends a placeholder
+(None) to each request that gets a token, and 4 replaces it. If step N + 1 needs that
+token as input, it is copied over on the GPU.
 """
 
 from collections import deque
@@ -12,23 +18,35 @@ from dataclasses import dataclass, field
 
 import torch
 
-from graphs import DecodeGraphs
+from graphs import DecodeGraphs, to_device
 from model import Batch, Group, PagedKVCache
 
 
 @dataclass
 class Request:
     id: int
-    tokens: list[int]  # prompt + generated tokens
+    tokens: list[int | None]  # prompt + generated tokens. None = still being computed
     max_tokens: int
-    generated: int = 0
+    num_prompt: int
+    generated: int = 0  # placeholders included
     num_computed: int = 0  # tokens whose K/V is already in the cache
     pages: list[int] = field(default_factory=list)
+    finished: bool = False
 
     @property
     def remaining(self):
         """Tokens still to run. 1 = decoding, more = prefilling."""
         return len(self.tokens) - self.num_computed
+
+
+@dataclass
+class Step:
+    """A forward pass that was launched on the GPU, and may still be running there."""
+
+    new_tokens: list[tuple[Request, int, int]]  # (request, index in its tokens, row)
+    on_gpu: torch.Tensor  # [rows] next tokens
+    on_cpu: torch.Tensor  # the same, valid once done has fired
+    done: torch.cuda.Event | None  # None on a CPU, where nothing runs in the background
 
 
 class Engine:
@@ -41,6 +59,7 @@ class Engine:
         max_running=64,
         stop_ids=(),
         graphs=False,
+        overlap=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
@@ -61,6 +80,8 @@ class Engine:
         self.running = []  # oldest first
         self.num_preemptions = 0
         self.next_id = 0
+        self.overlap = overlap
+        self.in_flight = None  # with overlap: the Step that was launched but not read yet
 
     # ---------------------------------------------------------------- public
 
@@ -73,21 +94,46 @@ class Engine:
             raise ValueError(f"{total} tokens can never fit in the KV cache")
         if total > self.model.cfg.max_position_embeddings:
             raise ValueError(f"{total} tokens exceed the model's context length")
-        req = Request(self.next_id, list(prompt), max_tokens)
+        req = Request(self.next_id, list(prompt), max_tokens, len(prompt))
         self.next_id += 1
         self.waiting.append(req)
         return req.id
 
     def has_work(self):
-        return bool(self.waiting or self.running)
+        return bool(self.waiting or self.running or self.in_flight)
 
     def step(self):
-        """Run one forward pass. Returns [(request id, new token, finished), ...]."""
+        """Run one forward pass. Returns [(request id, new token, finished), ...].
+
+        With overlap, the tokens are those of the pass before it.
+        """
+        step = self.launch()
+        if self.overlap:
+            step, self.in_flight = self.in_flight, step
+        return self.update(step) if step else []
+
+    def launch(self):
+        """Start a forward pass without waiting for it. None if there is nothing to run."""
         self.admit()
         scheduled = self.schedule()
         if not scheduled:
-            return []
-        return self.update(scheduled, self.forward(scheduled).tolist())
+            return None
+        on_gpu = self.forward(scheduled)
+        # A real copy, always: the next replay of the same CUDA graph overwrites on_gpu.
+        on_cpu, done = on_gpu.to("cpu", non_blocking=True, copy=True), None
+        if on_gpu.is_cuda:
+            done = torch.cuda.Event()
+            done.record()  # fires once the GPU gets past the copy above
+
+        new_tokens = []
+        for row, (req, n) in enumerate(scheduled):
+            req.num_computed += n
+            if req.remaining > 0:
+                continue  # prompt not finished, so this prediction is meaningless
+            new_tokens.append((req, len(req.tokens), row))
+            req.tokens.append(None)
+            req.generated += 1
+        return Step(new_tokens, on_gpu, on_cpu, done)
 
     # ------------------------------------------------------------- scheduling
 
@@ -114,7 +160,9 @@ class Engine:
         i = 0
         while i < len(self.running):  # preemption can shrink the list as we go
             req = self.running[i]
-            if req.remaining == 1 and self.ensure_page(req):
+            # With overlap, a request can be here just to wait for its last token.
+            more = req.generated < req.max_tokens
+            if req.remaining == 1 and more and self.ensure_page(req):
                 scheduled.append((req, 1))
             i += 1
 
@@ -153,7 +201,10 @@ class Engine:
         self.num_preemptions += 1
 
     def release(self, req):
-        self.running.remove(req)
+        if req in self.running:
+            self.running.remove(req)
+        else:
+            self.waiting.remove(req)  # preempted while its last token was in flight
         self.free_pages.extend(req.pages)
         req.pages = []
 
@@ -161,29 +212,46 @@ class Engine:
 
     def forward(self, scheduled):
         """Returns the next token of every scheduled request, on the GPU."""
+        unknown = self.find_unknown_tokens(scheduled)
         # Prefill chunks come in too many shapes to record. A step with any runs normally.
         if self.graphs and all(n == 1 for _, n in scheduled):
-            return self.graphs.run([self.decode_row(req) for req, _ in scheduled])
-        return self.model(self.build_batch(scheduled), self.cache).argmax(-1)
+            return self.graphs.run([self.decode_row(req) for req, _ in scheduled], unknown)
+        batch = self.build_batch(scheduled)
+        if unknown:
+            rows, values = unknown
+            batch.tokens[rows] = values
+        return self.model(batch, self.cache).argmax(-1)
+
+    def find_unknown_tokens(self, scheduled):
+        """Inputs that the step in flight is still computing: (rows, values), or None.
+
+        Only a decode can need one, and decodes come first in the batch, one row each.
+        """
+        rows = [i for i, (req, _) in enumerate(scheduled) if req.tokens[req.num_computed] is None]
+        if not rows:
+            return None
+        source = {req.id: row for req, _, row in self.in_flight.new_tokens}
+        source = [source[scheduled[i][0].id] for i in rows]
+        return to_device(rows, self.device), self.in_flight.on_gpu[to_device(source, self.device)]
 
     def decode_row(self, req):
         """One request's input for DecodeGraphs.run."""
         pos, S = req.num_computed, self.page_size
-        return [req.tokens[pos], pos, req.pages[pos // S], pos % S, *req.pages[: self.pages_for(pos + 1)]]
+        return [req.tokens[pos] or 0, pos, req.pages[pos // S], pos % S, *req.pages[: self.pages_for(pos + 1)]]
 
     def build_batch(self, scheduled):
         S = self.page_size
         tokens, positions, write_page, write_offset, last = [], [], [], [], []
         for req, n in scheduled:
             span = range(req.num_computed, req.num_computed + n)
-            tokens += req.tokens[span.start : span.stop]
+            tokens += [token or 0 for token in req.tokens[span.start : span.stop]]  # None -> 0
             positions += span
             write_page += [req.pages[p // S] for p in span]
             write_offset += [p % S for p in span]
             last.append(len(tokens) - 1)
 
         def tensor(x):
-            return torch.tensor(x, device=self.device)
+            return to_device(x, self.device)
 
         positions = tensor(positions)
 
@@ -210,7 +278,7 @@ class Engine:
         used = [r.pages[: self.pages_for(r.num_computed + T)] for r in reqs]
         P = max(len(pages) for pages in used)
         # Pad short page tables with page 0. The mask hides it.
-        table = torch.tensor([p + [0] * (P - len(p)) for p in used], device=self.device)
+        table = to_device([p + [0] * (P - len(p)) for p in used], self.device)
 
         # Token at position p may see positions 0..p. That one rule covers
         # causality, the unused end of the last page, and padded pages.
@@ -218,16 +286,21 @@ class Engine:
         mask = torch.arange(P * self.page_size, device=self.device) <= pos
         return Group(start, len(reqs), T, table, mask)
 
-    def update(self, scheduled, next_tokens):
+    def update(self, step):
+        """Wait for a step's tokens and hand them out."""
+        if step.done:
+            step.done.synchronize()
+        next_tokens = step.on_cpu.tolist()
         events = []
-        for (req, n), token in zip(scheduled, next_tokens):
-            req.num_computed += n
-            if req.remaining > 0:
-                continue  # prompt not finished, so this prediction is meaningless
-            req.tokens.append(token)
-            req.generated += 1
-            finished = token in self.stop_ids or req.generated >= req.max_tokens
-            if finished:
+        for req, index, row in step.new_tokens:
+            if req.finished:
+                continue  # it hit a stop token after this step was launched
+            token = next_tokens[row]
+            req.tokens[index] = token
+            req.finished = token in self.stop_ids or index + 1 == req.num_prompt + req.max_tokens
+            if req.finished:
+                # The next step may still write to these pages. That is fine: whoever
+                # gets them next is launched later, and the GPU runs steps in order.
                 self.release(req)
-            events.append((req.id, token, finished))
+            events.append((req.id, token, req.finished))
         return events
