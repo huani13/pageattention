@@ -10,10 +10,12 @@ import random
 
 import pytest
 import torch
+from torch.nn.attention.varlen import varlen_attn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+import model as model_module
 from engine import Engine
-from model import Qwen3
+from model import Qwen3, slow_varlen_attn
 
 
 @pytest.fixture(scope="module")
@@ -59,6 +61,9 @@ SETTINGS = {
     "flex": dict(flex=True),
     "flex_small_chunks": dict(flex=True, page_size=16, token_budget=40, max_running=5),
     "flex_preemption": dict(flex=True, page_size=16, num_pages=6, max_running=8),
+    "varlen": dict(varlen=True),
+    "varlen_small_chunks": dict(varlen=True, page_size=16, token_budget=40, max_running=5),
+    "varlen_preemption": dict(varlen=True, page_size=16, num_pages=6, max_running=8),
 }
 
 
@@ -155,6 +160,54 @@ def test_flex_page_lists_cover_the_mask(models, monkeypatch):
     while engine.has_work():
         engine.step()
     assert kinds == {True, False}
+
+
+def run_varlen_engine(model, page_size, spy_on, spy, monkeypatch):
+    """Generate with prompts that end just before, on and after a page boundary."""
+    monkeypatch.setattr(model_module, spy_on, spy)
+    engine = Engine(model, varlen=True, page_size=page_size, num_pages=24, token_budget=100)
+    rng = random.Random(2)
+    for n in (5, page_size - 1, page_size, page_size + 1, 450, 1):
+        engine.add_request([rng.randrange(199) for _ in range(n)], 20)
+    while engine.has_work():
+        engine.step()
+
+
+def test_varlen_arguments(models, monkeypatch):
+    """The CPU version ignores some arguments that the real kernel relies on."""
+    decodes = set()
+
+    def spy(q, k, v, cu_seq_q, cu_seq_k, max_q, max_k, **kwargs):
+        lengths, table = kwargs["seqused_k"], kwargs["block_table"]
+        for x in (cu_seq_q, cu_seq_k, lengths, table):
+            assert x.dtype == torch.int32
+        assert cu_seq_q[-1] == len(q) and cu_seq_q.diff().max() == max_q
+        assert cu_seq_k.diff().equal(lengths) and lengths.max() == max_k
+        assert table.shape == (len(lengths), -(-max_k // k.shape[1]))
+        assert k.is_contiguous() and v.is_contiguous()  # the pool itself, not a copy
+        decodes.add(max_q == 1)
+        return slow_varlen_attn(q, k, v, cu_seq_q, cu_seq_k, max_q, max_k, **kwargs)
+
+    run_varlen_engine(models[1], 256, "slow_varlen_attn", spy, monkeypatch)
+    assert decodes == {True, False}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_varlen_kernel_matches_slow_version(models, monkeypatch):
+    """The kernel has no float32, where tokens could be compared. So compare each call."""
+    decodes = set()
+
+    def spy(q, k, v, *args, **kwargs):
+        out = varlen_attn(q, k, v, *args, **kwargs)
+        expected = slow_varlen_attn(q.double(), k.double(), v.double(), *args, **kwargs)
+        error = (out.double() - expected).abs().max() / expected.abs().max()
+        assert error < 0.02  # bfloat16 rounds to about 0.4%
+        decodes.add(args[2] == 1)
+        return out
+
+    model = copy.deepcopy(models[1]).to("cuda", torch.bfloat16)
+    run_varlen_engine(model, 256, "varlen_attn", spy, monkeypatch)
+    assert decodes == {True, False}
 
 
 def test_stop_token(models):

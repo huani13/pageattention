@@ -22,7 +22,7 @@ def shell(command):
 # Modal enforces these timeouts itself, so they hold even if our side dies.
 @app.function(timeout=10 * 60, **RESOURCES)
 def test():
-    shell("pytest -q --show-capture=no --durations=0 -k 'compiled or decode_kernel' test_engine.py")
+    shell("pytest -q --show-capture=no --durations=0 -k 'compiled or decode_kernel or varlen_kernel' test_engine.py")
 
 
 @app.function(timeout=20 * 60, **RESOURCES)

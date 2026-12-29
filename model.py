@@ -1,9 +1,10 @@
 """Qwen3 in plain PyTorch, with attention that reads a paged KV cache.
 
-Attention has three paths, and the engine picks one per group:
+Attention has four paths, and the engine picks one per group:
     gather     copy each request's pages into one padded tensor, then call SDPA
     in place   bring the queries to the pages instead, so no K/V is ever copied
     flex       FlexAttention: compile a kernel that walks each request's page list
+    varlen     varlen_attn: call FlashAttention's ready-made kernel that does the same
 
 Shape letters used below:
     N   new tokens in this step, all requests packed back to back
@@ -16,12 +17,14 @@ Shape letters used below:
 
 import json
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from torch.nn.attention.varlen import varlen_attn
 
 
 @dataclass
@@ -51,7 +54,8 @@ class PagedKVCache:
 
     k and v are always indexed [layer, page, kv_head, slot, D]. token_major only
     changes the order in memory: slots before heads, so that all pages together
-    are one long run of tokens. FlexAttention needs that to read the pool uncopied.
+    are one long run of tokens. The flex and varlen paths need that to read the pool
+    uncopied.
     """
 
     def __init__(self, cfg, num_pages, page_size, device, dtype, token_major=False):
@@ -119,13 +123,31 @@ class FlexGroup:
 
 
 @dataclass
+class VarlenGroup:
+    """Requests attended with varlen_attn, their n new tokens packed back to back.
+
+    The kernel takes a request's queries to be the last of its tokens. So lengths is
+    all it needs to know for causality and for the unused end of the last page.
+    """
+
+    start: int
+    n: int
+    q_ends: torch.Tensor  # [B + 1] request i's queries are rows q_ends[i] : q_ends[i + 1]
+    k_ends: torch.Tensor  # [B + 1] the same for K/V. Required, but page_table replaces it
+    lengths: torch.Tensor  # [B] cached tokens per request, the new ones included
+    page_table: torch.Tensor  # [B, P] page ids in logical order, padded with 0
+    max_q: int  # most new tokens in any request
+    max_k: int  # largest length
+
+
+@dataclass
 class Batch:
     tokens: torch.Tensor  # [N]
     positions: torch.Tensor  # [N] position of each token inside its own request
     write_page: torch.Tensor  # [N] page that receives this token's K/V
     write_offset: torch.Tensor  # [N] slot inside that page
     last: torch.Tensor  # [num requests] row of each request's last new token
-    groups: list[Group | InPlaceGroup | FlexGroup]
+    groups: list[Group | InPlaceGroup | FlexGroup | VarlenGroup]
 
 
 def apply_rope(x, cos, sin):
@@ -172,6 +194,25 @@ torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit,
 compiled_flex_paged_attention = torch.compile(flex_paged_attention, dynamic=False, fullgraph=True)
 
 
+def slow_varlen_attn(
+    q, k, v, cu_seq_q, cu_seq_k, max_q, max_k, *, window_size, enable_gqa, seqused_k, block_table
+):
+    """What varlen_attn computes for us, one request at a time. It has no CPU version."""
+    outs = []
+    for i, (start, end) in enumerate(pairwise(cu_seq_q.tolist())):
+        length = seqused_k[i].item()
+        keys, values = (
+            pool[block_table[i]].flatten(0, 1)[:length].transpose(0, 1)  # [kv_heads, length, D]
+            .repeat_interleave(q.shape[1] // pool.shape[2], dim=0)
+            for pool in (k, v)
+        )
+        slots = torch.arange(length, device=q.device)
+        mask = slots <= slots[length - (end - start) :, None]  # the queries come last
+        out = F.scaled_dot_product_attention(q[start:end].transpose(0, 1), keys, values, attn_mask=mask)
+        outs.append(out.transpose(0, 1))
+    return torch.cat(outs)
+
+
 class Attention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -198,7 +239,12 @@ class Attention(nn.Module):
 
         # 2. Attend, one group at a time.
         outs = []
-        paths = {Group: self.attend, InPlaceGroup: self.attend_in_place, FlexGroup: self.attend_flex}
+        paths = {
+            Group: self.attend,
+            InPlaceGroup: self.attend_in_place,
+            FlexGroup: self.attend_flex,
+            VarlenGroup: self.attend_varlen,
+        }
         for g in batch.groups:
             outs.append(paths[type(g)](q, g, k_pool, v_pool))
         return self.o_proj(torch.cat(outs))
@@ -266,6 +312,23 @@ class Attention(nn.Module):
             k_pool.shape[2], g.q_block,
         )
         return out.transpose(1, 2).flatten(2).flatten(0, 1)[: g.n]  # [n, q_heads * D]
+
+    def attend_varlen(self, q, g, k_pool, v_pool):
+        attention = varlen_attn if q.is_cuda else slow_varlen_attn
+        out = attention(
+            q[g.start : g.start + g.n],
+            k_pool.transpose(1, 2),  # [pool pages, S, kv_heads, D], as it is in memory
+            v_pool.transpose(1, 2),
+            g.q_ends,
+            g.k_ends,
+            g.max_q,
+            g.max_k,
+            window_size=(-1, 0),  # causal
+            enable_gqa=True,
+            seqused_k=g.lengths,
+            block_table=g.page_table,
+        )
+        return out.flatten(1)  # [n, q_heads * D]
 
 
 class MLP(nn.Module):

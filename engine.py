@@ -10,10 +10,11 @@ Every step():
 import heapq
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import accumulate
 
 import torch
 
-from model import Batch, FlexGroup, Group, InPlaceGroup, PagedKVCache
+from model import Batch, FlexGroup, Group, InPlaceGroup, PagedKVCache, VarlenGroup
 
 # Query block sizes for FlexAttention. Prefill is padded to a multiple of its block.
 DECODE_Q_BLOCK = 16
@@ -46,16 +47,25 @@ class Engine:
         stop_ids=(),
         in_place_min_tokens=12288,
         flex=False,
+        varlen=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
         if flex and (page_size < 16 or page_size & (page_size - 1)):
             raise ValueError("FlexAttention needs a page_size that is a power of 2, at least 16")
         weight = model.embed_tokens.weight
+        if flex and varlen:
+            raise ValueError("pick one of flex and varlen")
+        # Limits of FlashAttention 2, the kernel behind varlen_attn on most GPUs.
+        if varlen and weight.is_cuda:
+            if page_size % 256:
+                raise ValueError("varlen_attn needs a page_size that is a multiple of 256")
+            if weight.dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("varlen_attn needs a float16 or bfloat16 model")
         self.model = model
         self.device = weight.device
         self.cache = PagedKVCache(
-            model.cfg, num_pages, page_size, weight.device, weight.dtype, token_major=flex
+            model.cfg, num_pages, page_size, weight.device, weight.dtype, token_major=flex or varlen
         )
         self.num_pages = num_pages
         self.page_size = page_size
@@ -65,8 +75,9 @@ class Engine:
         # Decode in place once gathering would copy at least this many token slots.
         # Below that, the fixed cost of the in-place path is not worth it.
         self.in_place_min_tokens = in_place_min_tokens
-        # Use FlexAttention for everything, instead of the other two paths.
+        # Use FlexAttention or varlen_attn for everything, instead of the other two paths.
         self.flex = flex
+        self.varlen = varlen
 
         # A heap, so we always hand out the lowest free page. In-place attention
         # scans the pool from page 0, so used pages should stay packed at the front.
@@ -192,22 +203,22 @@ class Engine:
         positions = tensor(positions)
 
         # All single-token requests share one group; each longer chunk gets its own
-        # (or, with FlexAttention, they share one too).
+        # (or, with flex and varlen, they share one too).
         singles = [req for req, n in scheduled if n == 1]
         groups = []
-        if self.flex:
+        if self.flex or self.varlen:
+            build = self.build_flex_group if self.flex else self.build_varlen_group
             if singles:
-                groups.append(self.build_flex_group(0, scheduled[: len(singles)], decode=True))
+                groups.append(build(0, scheduled[: len(singles)], decode=True))
             if len(singles) < len(scheduled):
-                chunks = scheduled[len(singles) :]
-                groups.append(self.build_flex_group(len(singles), chunks, decode=False))
+                groups.append(build(len(singles), scheduled[len(singles) :], decode=False))
         elif singles:
             longest = max(self.pages_for(req.num_computed + 1) for req in singles)
             if len(singles) * longest * S >= self.in_place_min_tokens:
                 groups.append(self.build_in_place_group(0, singles))
             else:
                 groups.append(self.build_group(0, singles, 1, positions))
-        if not self.flex:
+        if not (self.flex or self.varlen):
             start = len(singles)
             for req, n in scheduled[len(singles) :]:
                 groups.append(self.build_group(start, [req], n, positions))
@@ -296,6 +307,27 @@ class Engine:
             q_pos=tensor(q_pos + [0] * (padded - n)).view(R, T),
             owner=tensor(owner),
             first_pos=tensor(first_pos),
+        )
+
+    def build_varlen_group(self, start, scheduled, decode):
+        # decode makes no difference here: varlen_attn sees it from max_q = 1.
+        counts = [n for _, n in scheduled]
+        lengths = [req.num_computed + n for req, n in scheduled]
+        used = [req.pages[: self.pages_for(end)] for (req, _), end in zip(scheduled, lengths)]
+        P = max(map(len, used))
+
+        def tensor(x):
+            return torch.tensor(x, dtype=torch.int32, device=self.device)
+
+        return VarlenGroup(
+            start=start,
+            n=sum(counts),
+            q_ends=tensor([0, *accumulate(counts)]),
+            k_ends=tensor([0, *accumulate(lengths)]),
+            lengths=tensor(lengths),
+            page_table=tensor([pages + [0] * (P - len(pages)) for pages in used]),
+            max_q=max(counts),
+            max_k=max(lengths),
         )
 
     def update(self, scheduled, next_tokens):

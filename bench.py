@@ -1,4 +1,4 @@
-"""Compare the three attention paths on the same workloads.
+"""Compare the four attention paths on the same workloads.
 
     pip install torch safetensors huggingface_hub
     python bench.py             Qwen3-0.6B, meant for a GPU
@@ -16,10 +16,14 @@ import torch
 from engine import Engine
 from model import Config, Qwen3
 
+# varlen needs pages of 256 tokens, so everything gets those. Flex also runs with 64,
+# to show what the page size itself does.
 PATHS = {
-    "gather": dict(in_place_min_tokens=float("inf")),
-    "in place": dict(in_place_min_tokens=0),
-    "flex": dict(flex=True),
+    "gather": dict(page_size=256, in_place_min_tokens=float("inf")),
+    "in place": dict(page_size=256, in_place_min_tokens=0),
+    "flex": dict(page_size=256, flex=True),
+    "flex 64": dict(page_size=64, flex=True),
+    "varlen": dict(page_size=256, varlen=True),
 }
 
 # Prompt lengths. Short requests next to a long one are the interesting case: gather
@@ -35,9 +39,10 @@ WORKLOADS = {
 def run(model, lengths, max_tokens, settings):
     """Returns (seconds until every prompt is prefilled, [seconds per decode step], outputs)."""
     longest = max(lengths) + max_tokens
-    num_pages = sum(-(-(n + max_tokens) // 64) for n in lengths) + len(lengths)
+    page_size = settings["page_size"]
+    num_pages = sum(-(-(n + max_tokens) // page_size) for n in lengths) + len(lengths)
     assert longest <= model.cfg.max_position_embeddings
-    engine = Engine(model, num_pages=num_pages, page_size=64, **settings)
+    engine = Engine(model, num_pages=num_pages, **settings)
     rng = random.Random(0)
     outputs = {}
     for n in lengths:
@@ -71,7 +76,7 @@ def main():
     workloads = WORKLOADS
     if args.tiny:
         cfg = Config(199, 48, 96, 2, 6, 2, 16, 1e-6, 1e6, 4096, True)
-        dtype = torch.float32
+        dtype = torch.bfloat16 if device == "cuda" else torch.float32
         model = Qwen3(cfg).to(device, dtype).eval()
         workloads = {name: [n // 16 for n in lengths] for name, lengths in WORKLOADS.items()}
     else:
