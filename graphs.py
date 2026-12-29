@@ -45,11 +45,12 @@ class Graph:
 
 
 class DecodeGraphs:
-    def __init__(self, model, cache, dummy_page):
+    def __init__(self, model, cache, dummy_page, compiled):
         self.model = model
         self.cache = cache
         # Padding rows need somewhere to write their K/V. No request owns this page.
         self.dummy_page = dummy_page
+        self.compiled = compiled
         self.device = cache.k.device
         self.graphs = {}  # (B, P) -> Graph, recorded the first time a shape shows up
         # One memory pool for all graphs, which is safe because they never run at once.
@@ -85,7 +86,8 @@ class DecodeGraphs:
             next_tokens = torch.zeros(B, dtype=torch.long)
             return Graph(inputs, next_tokens, lambda: next_tokens.copy_(self.decode(inputs)))
 
-        # Warm up first: one-time setup inside PyTorch must not end up in the graph.
+        # Warm up first: one-time setup inside PyTorch, and torch.compile's own compiling,
+        # must not end up in the graph.
         for _ in range(2):
             self.decode(inputs)
         graph = torch.cuda.CUDAGraph()
@@ -96,8 +98,11 @@ class DecodeGraphs:
     @torch.inference_mode()
     def decode(self, inputs):
         """What gets recorded. Everything that changes between steps comes from inputs."""
-        tokens, positions, write_page, write_offset = inputs[:, :4].unbind(1)
-        table = inputs[:, 4:]
+        # Real copies: slices have gaps between their rows, and torch.compile would compile
+        # again for every gap size. contiguous() is not enough, it skips single rows.
+        packed = torch.contiguous_format
+        tokens, positions, write_page, write_offset = inputs[:, :4].T.clone(memory_format=packed).unbind()
+        table = inputs[:, 4:].clone(memory_format=packed)
         B, P = table.shape
         slots = torch.arange(P * self.cache.page_size, device=self.device)
         mask = slots <= positions.view(B, 1, 1, 1)  # the same rule as Engine.build_group
@@ -110,4 +115,4 @@ class DecodeGraphs:
             groups=[Group(0, B, 1, table, mask)],
         )
         # argmax inside the graph, so each graph keeps B tokens and not B * vocab_size logits.
-        return self.model(batch, self.cache).argmax(-1)
+        return self.model(batch, self.cache, self.compiled).argmax(-1)

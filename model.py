@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+import torch._dynamo
+import torch.fx.experimental._config
 import torch.nn.functional as F
 from torch import nn
 
@@ -99,27 +101,24 @@ class Attention(nn.Module):
         self.q_norm = nn.RMSNorm(self.D, eps=cfg.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.D, eps=cfg.rms_norm_eps)
 
-    def forward(self, x, batch, k_pool, v_pool, cos, sin):
-        # k_pool / v_pool: this layer's pages, [num_pages, S, kv_heads, D]
+    def write(self, x, cos, sin, page, offset, k_pool, v_pool):
+        """Write the new K/V into its pages. Returns the queries, [N, q_heads, D].
+
+        k_pool / v_pool: this layer's pages, [pages, S, kv_heads, D].
+        """
         q = self.q_norm(self.q_proj(x).unflatten(-1, (self.q_heads, self.D)))
         k = self.k_norm(self.k_proj(x).unflatten(-1, (self.kv_heads, self.D)))
-        v = self.v_proj(x).unflatten(-1, (self.kv_heads, self.D))
-        q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        k_pool[page, offset] = apply_rope(k, cos, sin)
+        v_pool[page, offset] = self.v_proj(x).unflatten(-1, (self.kv_heads, self.D))
+        return apply_rope(q, cos, sin)
 
-        # 1. Write the new K/V into its pages.
-        k_pool[batch.write_page, batch.write_offset] = k
-        v_pool[batch.write_page, batch.write_offset] = v
-
-        # 2. Attend, one group at a time.
-        outs = [self.attend(q, g, k_pool, v_pool) for g in batch.groups]
-        return self.o_proj(torch.cat(outs))
-
-    def attend(self, q, g, k_pool, v_pool):
-        q = q[g.start : g.start + g.B * g.T].unflatten(0, (g.B, g.T)).transpose(1, 2)
-        k = self.gather(k_pool, g.page_table)
-        v = self.gather(v_pool, g.page_table)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=g.mask)
-        return out.transpose(1, 2).flatten(2).flatten(0, 1)  # [B * T, q_heads * D]
+    def attend(self, q, page_table, mask, k_pool, v_pool):
+        """Attention for one group. q: [B * T, q_heads, D]. Returns [B * T, q_heads * D]."""
+        q = q.unflatten(0, (page_table.shape[0], mask.shape[2])).transpose(1, 2)
+        k = self.gather(k_pool, page_table)
+        v = self.gather(v_pool, page_table)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return out.transpose(1, 2).flatten(2).flatten(0, 1)
 
     def gather(self, pool, page_table):
         # This copy is the price of pure PyTorch. FlashInfer reads pages in place.
@@ -147,9 +146,41 @@ class Block(nn.Module):
         self.post_attention_layernorm = nn.RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, *args):
-        x = x + self.self_attn(self.input_layernorm(x), *args)
+    def forward(self, x, batch, k_pool, v_pool, cos, sin, compiled=False):
+        before, attend, after = COMPILED if compiled else PLAIN
+        q = before(self, x, cos, sin, batch.write_page, batch.write_offset, k_pool, v_pool)
+        outs = [
+            attend(self.self_attn, q[g.start : g.start + g.B * g.T], g.page_table, g.mask, k_pool, v_pool)
+            for g in batch.groups
+        ]
+        return after(self, x, torch.cat(outs))
+
+    def before(self, x, *args):
+        """Everything in front of the attention, and the K/V write."""
+        return self.self_attn.write(self.input_layernorm(x), *args)
+
+    def after(self, x, out):
+        """Everything behind it."""
+        x = x + self.self_attn.o_proj(out)
         return x + self.mlp(self.post_attention_layernorm(x))
+
+
+# torch.compile fuses the many small operations of a layer into a few kernels.
+# Three functions instead of one, because the number of groups changes between steps, and
+# one function around the loop over them would be compiled again for every number.
+# All layers share the compiled code. dynamic=True makes it work for any number of tokens,
+# requests and pages, except that PyTorch compiles separately for sizes of 1.
+#
+# The K/V write in Block.before must stay in place. torch.compile copies the whole cache
+# if K and V share one tensor, or if one function writes to several layers. So keep the
+# pools separate and compile one layer at a time.
+
+# Otherwise sizes that are equal by chance in the first call are assumed to be always equal.
+torch.fx.experimental._config.use_duck_shape = False
+# The default of 8 versions per function is tight for attend, and one more is an error.
+torch._dynamo.config.recompile_limit = 32
+PLAIN = (Block.before, Attention.attend, Block.after)
+COMPILED = tuple(torch.compile(f, dynamic=True, fullgraph=True) for f in PLAIN)
 
 
 class Qwen3(nn.Module):
@@ -183,7 +214,7 @@ class Qwen3(nn.Module):
         return model.to(device=device, dtype=dtype).eval()
 
     @torch.inference_mode()
-    def forward(self, batch, cache):
+    def forward(self, batch, cache, compiled=False):
         """Run one step. Returns next-token logits, [num requests, vocab_size]."""
         x = self.embed_tokens(batch.tokens)  # [N, hidden_size]
 
@@ -193,7 +224,7 @@ class Qwen3(nn.Module):
         cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
 
         for i, layer in enumerate(self.layers):
-            x = layer(x, batch, cache.k[i], cache.v[i], cos, sin)
+            x = layer(x, batch, cache.k[i], cache.v[i], cos, sin, compiled)
 
         # Only each request's last token predicts something we need.
         return self.lm_head(self.norm(x[batch.last]))

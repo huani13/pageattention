@@ -60,6 +60,7 @@ class Engine:
         stop_ids=(),
         graphs=False,
         overlap=False,
+        compiled=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
@@ -68,7 +69,10 @@ class Engine:
         self.device = weight.device
         # One extra page that no request ever gets, for the padding rows of CUDA graphs.
         self.cache = PagedKVCache(model.cfg, num_pages + 1, page_size, weight.device, weight.dtype)
-        self.graphs = DecodeGraphs(model, self.cache, dummy_page=num_pages) if graphs else None
+        self.compiled = compiled
+        self.graphs = None
+        if graphs:
+            self.graphs = DecodeGraphs(model, self.cache, dummy_page=num_pages, compiled=compiled)
         self.num_pages = num_pages
         self.page_size = page_size
         self.token_budget = token_budget
@@ -210,6 +214,7 @@ class Engine:
 
     # ---------------------------------------------------------------- forward
 
+    @torch.inference_mode()  # for the inputs too: torch.compile treats other tensors as a new case
     def forward(self, scheduled):
         """Returns the next token of every scheduled request, on the GPU."""
         unknown = self.find_unknown_tokens(scheduled)
@@ -220,7 +225,7 @@ class Engine:
         if unknown:
             rows, values = unknown
             batch.tokens[rows] = values
-        return self.model(batch, self.cache).argmax(-1)
+        return self.model(batch, self.cache, self.compiled).argmax(-1)
 
     def find_unknown_tokens(self, scheduled):
         """Inputs that the step in flight is still computing: (rows, values), or None.

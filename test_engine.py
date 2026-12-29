@@ -7,6 +7,7 @@
 import copy
 import functools
 import random
+import shutil
 
 import pytest
 import torch
@@ -14,7 +15,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from engine import Engine
 from graphs import round_up
-from model import Qwen3
+from model import COMPILED, Qwen3
 
 
 @pytest.fixture(scope="module")
@@ -64,10 +65,20 @@ SETTINGS = {
     "overlap_graphs_preemption": dict(
         overlap=True, graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8
     ),
+    "compiled": dict(compiled=True),
+    "everything": dict(compiled=True, overlap=True, graphs=True, token_budget=40, max_running=8),
 }
 
 
-@pytest.mark.parametrize("name", SETTINGS)
+needs_compiler = pytest.mark.skipif(
+    not shutil.which("g++"), reason="on a CPU, torch.compile needs g++ and the Python headers"
+)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [pytest.param(n, marks=needs_compiler) if "compiled" in s else n for n, s in SETTINGS.items()],
+)
 def test_matches_reference(models, name):
     check_against_reference(*models, name)
 
@@ -77,6 +88,7 @@ def test_matches_reference(models, name):
 @pytest.mark.parametrize("name", SETTINGS)
 def test_matches_reference_on_gpu(models, name):
     reference, model = models
+    torch._dynamo.reset()  # PyTorch limits how often one function is compiled, CPU included
     check_against_reference(reference, copy.deepcopy(model).to("cuda", torch.float32), name)
 
 
@@ -106,6 +118,48 @@ def check_against_reference(reference, model, name):
         assert engine.num_preemptions > 0
     if engine.graphs:
         assert len(engine.graphs.graphs) > 1  # several shapes, recorded and replayed
+
+
+@needs_compiler
+def test_layers_share_compiled_code(models):
+    """Compiling is slow, so it must not happen again for every layer or shape."""
+    model = models[1]
+    torch._dynamo.reset()
+    counters = torch._dynamo.utils.counters
+    counters.clear()
+    for graphs in (False, True):
+        engine = Engine(model, compiled=True, graphs=graphs)
+        for batch in [(3,), (40,), (1,), (30, 5), (20, 50, 7, 9), (1, 2, 60, 18, 33, 70)]:
+            for n in batch:
+                engine.add_request(list(range(n)), 25)
+            while engine.has_work():
+                engine.step()
+    # before and after: for 1 token and for more.
+    # attend: for 1 request with 1 token, 1 with more, and more with 1. Each for 1 page and for more.
+    count = counters["stats"]["unique_graphs"]
+    assert count <= 2 + 2 + 6
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@torch.inference_mode()
+def test_compiled_write_copies_nothing_on_gpu(models):
+    """torch.compile may turn an in-place write into a copy of the whole cache."""
+    torch._dynamo.reset()
+    model = copy.deepcopy(models[1]).to("cuda", torch.float32)
+    x, rope = torch.ones(4, 48, device="cuda"), torch.ones(4, 1, 8, device="cuda")
+    page = torch.arange(4, device="cuda")
+
+    def extra_memory(num_pages):
+        k_pool, v_pool = torch.zeros(2, num_pages, 16, 2, 16, device="cuda")
+        for _ in range(3):  # compile first, measure the last call
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            COMPILED[0](model.layers[0], x, rope, rope, page, page, k_pool, v_pool)
+        assert k_pool[page, page].any() and v_pool[page, page].any()
+        return torch.cuda.max_memory_allocated() - before
+
+    # Some memory is always needed (about 9 MB), but it must not grow with the cache.
+    assert extra_memory(20000) == extra_memory(100)
 
 
 def test_round_up():
