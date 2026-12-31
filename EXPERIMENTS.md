@@ -10,6 +10,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 3 | 2026-12-31 | What do CUDA graphs, overlap scheduling and `torch.compile` each give with gather? | One request: graphs make decode 2.2x to 3.2x faster, overlap adds little. 16 or 64 requests: no real gain, and `compiled` makes decode 2.6x to 2.9x slower. |
 | 4 | 2026-12-31 | Was the compiled attention the slow part? | Yes. Without it, compile helps everywhere. All three together: 2.7x to 4.1x faster with one request, 2 to 5% with 16 or 64. |
 | 5 | 2026-12-31 | With graphs, overlap and compile on, what does FlashInfer give over gather? | Faster decode in every case: 1.2x and 1.8x with one request, 5.1x with 16 and 5.8x with 64. |
+| 6 | 2026-12-31 | How close is our engine to vLLM? | With the same limits and the same kernel (FlashInfer): decode steps 8 to 11% slower, throughput with 200 requests 4% lower. With gather: 7.5x lower. |
 
 ---
 
@@ -422,6 +423,111 @@ Compare both with vLLM.
 
 ```bash
 python modal_run.py bench --settings everything "flashinfer everything"   # $0.05
+```
+
+---
+
+## 6. Our engine against vLLM (2026-12-31)
+
+### Question
+
+How close does our engine get to vLLM, and does the difference come from the attention kernel
+or from the rest of the engine?
+
+### What we built
+
+`compare.py` runs every engine through the same Python loop: add requests as token ids, call
+`step()`, note when each token arrives. No HTTP server.
+
+| Engine | Attention kernel | Limits |
+|---|---|---|
+| gather | copy pages, then SDPA | ours |
+| flashinfer | FlashInfer | ours |
+| vllm | FlashAttention, its default on an A10 | ours |
+| vllm-flashinfer | FlashInfer | ours |
+| vllm-default | FlashAttention | vLLM's defaults |
+
+"Ours" is 64 running requests, a token budget of 512, 65,536 tokens of KV cache, page size 64, no
+prefix caching, one process. vLLM's defaults here are 256 requests, a budget of 8192, 171,520
+tokens of KV cache, prefix caching, and scheduling in a second process.
+
+### Setup
+
+- NVIDIA A10, Qwen3-0.6B in bfloat16, greedy, vLLM 0.36.0, torch 2.14.0, FlashInfer 0.7.6.post1.
+- Our engine with CUDA graphs, overlap and compile. vLLM with its own versions of all three.
+- Random prompts, fixed output lengths. One warm-up run per case with other prompts, then one
+  timed run. No graph was recorded and no request was preempted while timing ours.
+- All at once: 200 requests, prompts of 32 to 1024 tokens, outputs of 32 to 256.
+
+### Results
+
+Decode step p50 in ms, 128 new tokens per request:
+
+| Engine | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|
+| gather | 4.60 | 7.29 | 42.10 | 82.80 |
+| flashinfer | 3.97 | 4.15 | 8.56 | 14.40 |
+| vllm | 3.68 | 3.86 | 8.05 | 13.38 |
+| vllm-flashinfer | 3.60 | 3.78 | 7.96 | 12.94 |
+| vllm-default | 3.68 | 3.88 | 8.07 | 13.35 |
+
+200 requests at once:
+
+| Engine | Output tokens/s | First token p50 | First token p99 | Time per token p50 |
+|---|---|---|---|---|
+| gather | 405 | 21.2 s | 55.9 s | 148.3 ms |
+| flashinfer | 2900 | 3.5 s | 7.8 s | 18.8 ms |
+| vllm | 2469 | 4.1 s | 9.6 s | 23.4 ms |
+| vllm-flashinfer | 3020 | 3.4 s | 7.6 s | 18.2 ms |
+| vllm-default | 3461 | 1.4 s | 2.5 s | 37.0 ms |
+
+Time to the first token of a single request, in ms:
+
+| Engine | 128 tokens | 1024 tokens |
+|---|---|---|
+| gather | 21.1 | 38.6 |
+| flashinfer | 16.6 | 30.3 |
+| vllm | 8.6 | 26.2 |
+| vllm-flashinfer | 8.2 | 26.4 |
+| vllm-default | 14.6 | 21.1 |
+
+At least 95% of the requests start with the same token as with gather, in every case.
+
+### What we learned
+
+- **With the same kernel and limits, we are close to vLLM.** Our decode steps take 8 to 11% longer
+  (0.4 ms with one request, 1.5 ms with 64), and throughput with 200 requests is 4% lower.
+- **The kernel mattered more than the engine.** Going from gather to FlashInfer gives 7.2x the
+  throughput with 200 requests. Going from there to vLLM with FlashInfer gives 4%.
+- **FlashInfer beat FlashAttention inside vLLM** with 200 requests at once: 22% more throughput.
+  With pure decode steps they are within 3%. So the gap is probably in steps that mix prefill and
+  decode, but we haven't measured those apart. It also means that our engine beats vLLM's default
+  kernel at our limits, by 17%.
+- **vLLM's defaults trade speed per request for throughput.** They give 15% more tokens/s than
+  vllm-flashinfer at our limits, and first tokens in less than half the time, but each request then
+  gets its tokens half as fast.
+- **Our largest gap is the first token of a short prompt:** 16.6 ms against 8.2 ms. We launch prefill
+  kernels one by one, while vLLM uses piecewise CUDA graphs there too. That is the likely cause, not
+  a measured one.
+
+### Limits
+
+- One timed run per case, on one GPU. Differences of a few percent, such as the 4%, may be noise.
+- A small model, where the time around the GPU work counts more than it would with a large one.
+- No requests arriving over time yet, and no HTTP server or detokenizing.
+- The "same limits" are ours. They aren't tuned for either engine.
+- Prefix caching can't help here, because random prompts share nothing.
+- Peak GPU memory wasn't measured.
+
+### Next
+
+- Requests arriving over time (`--tests arrivals`), at rates below and near these throughputs.
+- Find the 0.4 to 1.5 ms per decode step, and try a larger token budget.
+
+### Reproduce
+
+```bash
+python modal_run.py compare   # $0.27, 12 minutes
 ```
 
 ---
