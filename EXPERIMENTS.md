@@ -13,7 +13,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 6 | 2026-12-31 | How close is our engine to vLLM? | With the same limits and the same kernel (FlashInfer): decode steps 8 to 11% slower, throughput with 200 requests 4% lower. With gather: 7.5x lower. |
 | 7 | 2026-12-31 | And when requests arrive over time? | All engines keep up with 16 requests per second. Against vLLM with the same kernel and limits, our tokens come 11 to 15% slower, and the first token takes 2 to 7 ms longer. |
 | 8 | 2026-12-31 | Where does our gap to vLLM come from? | Decode: the GPU never waits, but we run more matrix multiplications, because vLLM merges the Q, K and V projections, and the two of the MLP. First token: our GPU waits for the CPU to launch kernels. |
-| 9 | 2026-12-31 | Why did gather get slower after experiment 4? | torch 2.14 instead of 2.16: 11 to 14% with 16 or 64 requests. The rewritten attention code costs about 1% or less. |
+| 9 | 2026-12-31 | Why did gather get slower after experiment 4? | torch 2.14 instead of 2.16: 10 to 15% with 16 or 64 requests. The rewritten attention code costs about 1% or less. |
 | 10 | 2026-12-31 | How much do the numbers move between runs? | About 1% for throughput and decode steps. The 3% throughput gap to vLLM in experiment 6 is real. |
 
 ---
@@ -698,7 +698,7 @@ Decode p50 in ms with everything on, both runs:
 
 ### What we learned
 
-- **It was torch.** With 16 and 64 requests, 2.14 is 11 to 14% slower than 2.16.
+- **It was torch.** With 16 and 64 requests, 2.14 is 10 to 15% slower than 2.16.
 - **The rewrite costs about 1% or less.** Launching a step takes 0.07 to 0.13 ms longer, because the page
   table is now sent separately.
 - FlashInfer hasn't been measured on torch 2.16. So its 5.1x and 5.8x over gather in
