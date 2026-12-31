@@ -1,4 +1,7 @@
-"""The Modal jobs: GPU tests, benchmark and text generation. Start them with modal_run.py, which caps the cost."""
+"""The Modal jobs: GPU tests, benchmark, and comparison with vLLM.
+
+Start them with modal_run.py, which caps the cost.
+"""
 
 import subprocess
 
@@ -15,10 +18,14 @@ KERNELS = " ".join(
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    # The versions that vLLM 0.36.0 pins, to compare with it later.
+    # The versions that vLLM 0.36.0 pins, to compare with it.
     .pip_install("torch==2.14.0", f"flashinfer-python=={FLASHINFER}")
     .pip_install("numpy", "safetensors", "huggingface_hub", "tokenizers", "transformers<5.28", "pytest")
     .run_commands(f"pip install --no-deps {KERNELS}")
+    .pip_install("vllm==0.36.0")
+    # vLLM switches FlashInfer off without a package of kernels for newer GPUs. The A10 doesn't
+    # need those, so tell vLLM that they are there.
+    .env({"VLLM_HAS_FLASHINFER_CUBIN": "1"})
     .add_local_dir(".", "/root/repo", ignore=[".git", "**/__pycache__"])
 )
 app = modal.App("pageattention", image=image)
@@ -46,6 +53,11 @@ def bench(args: str = ""):
     shell("pytest -q --show-capture=no -k on_gpu test_engine.py")
 
 
-@app.function(timeout=5 * 60, **RESOURCES)
+@app.function(timeout=30 * 60, **RESOURCES)
+def compare(args: str = ""):
+    shell(f"python -u compare.py {args}")
+
+
+@app.function(timeout=8 * 60, **RESOURCES)
 def text(args: str = ""):
-    shell(f"python -u run.py {args}")
+    shell(f"python -u compare.py --tests text {args}")
