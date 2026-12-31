@@ -4,6 +4,9 @@
     python modal_run.py bench [options of bench.py]
     python modal_run.py compare [options of compare.py]
     python modal_run.py text [options of compare.py]
+    python modal_run.py profile [options of profile_engines.py]
+    python modal_run.py torch214    this code and an old commit, on two versions of torch.
+    python modal_run.py torch216    First: mkdir old && git archive ee9105b | tar -x -C old
 
 Usage is what Modal has metered this month, credits included. Its numbers can lag, so
 we also keep our own estimate (time x price) and always trust the higher of the two.
@@ -23,12 +26,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-LIMIT = 4.00  # dollars per month, below the $5 usage limit set on Modal itself
+LIMIT = 14.50  # dollars per month, below the $15 usage limit set on Modal itself
 APP = "pageattention"
 # Dollars per hour at full use: A10, 4 CPU cores, 16 GiB. From `modal billing rates`.
 RATE = 0.99 + 4 * 0.0473 + 16 * 0.008
 # Minutes: the timeout in modal_app.py plus startup time.
-MAX_MINUTES = {"test": 15, "bench": 20, "compare": 35, "text": 12}
+MAX_MINUTES = {"test": 15, "bench": 20, "compare": 65, "text": 12, "profile": 25, "torch214": 30, "torch216": 30}
 POLL_SECONDS = 15
 MODAL = os.environ.get("MODAL_BIN", str(Path(sys.executable).with_name("modal")))
 LEDGER = Path(os.environ.get("MODAL_LEDGER", Path.home() / ".modal_usage.json"))

@@ -3,6 +3,10 @@
     python compare.py                                  needs a GPU, vllm and flashinfer
     python compare.py --engines gather vllm --tests fixed
     python compare.py --tests arrivals --rates 2 8     requests per second
+    python compare.py --tests sharegpt                 real conversations instead of random tokens
+    python compare.py --engines flashinfer:budget=2048,running=128,kv=131072
+                                                       other limits than the usual ones
+    python compare.py --rounds 3 --repeats 3           how much do the numbers move?
     python compare.py --tests text                     do all engines write normal text?
     python compare.py --tiny --engines gather          small random model, to check that the script runs
 
@@ -16,6 +20,7 @@ import gc
 import json
 import os
 import random
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -24,25 +29,38 @@ from collections import deque
 from pathlib import Path
 
 PAGE_SIZE = 64
-KV_TOKENS = 65536
-TOKEN_BUDGET = 512
-MAX_RUNNING = 64
+# budget: tokens per step. running: requests at once. kv: tokens in the KV cache.
+LIMITS = dict(budget=512, running=64, kv=65536)
+
+
+def make_engine(spec, args):
+    """spec: a name from ENGINES, optionally with other limits: name:budget=2048,running=128"""
+    name, _, changes = spec.partition(":")
+    limits = LIMITS | {k: int(v) for k, v in (c.split("=") for c in changes.split(",") if c)}
+    assert limits.keys() == LIMITS.keys(), spec
+    return ENGINES[name](args, limits)
+
 
 # The same limits as ours. Our engine has no prefix caching.
-MATCHED = dict(
-    block_size=PAGE_SIZE,
-    num_gpu_blocks_override=KV_TOKENS // PAGE_SIZE + 1,  # vLLM keeps one for itself
-    max_num_batched_tokens=TOKEN_BUDGET,
-    max_num_seqs=MAX_RUNNING,
-    enable_prefix_caching=False,
-)
+def matched(limits):
+    return dict(
+        block_size=PAGE_SIZE,
+        num_gpu_blocks_override=limits["kv"] // PAGE_SIZE + 1,  # vLLM keeps one for itself
+        max_num_batched_tokens=limits["budget"],
+        max_num_seqs=limits["running"],
+        enable_prefix_caching=False,
+    )
+
+
 # On an A10 vLLM uses FlashAttention's kernel, unless told otherwise.
 ENGINES = {
-    "gather": lambda tiny: Ours("gather", tiny),
-    "flashinfer": lambda tiny: Ours("flashinfer", tiny),
-    "vllm": lambda tiny: VLLM(in_process=True, **MATCHED),
-    "vllm-flashinfer": lambda tiny: VLLM(in_process=True, attention_backend="FLASHINFER", **MATCHED),
-    "vllm-default": lambda tiny: VLLM(in_process=False),
+    "gather": lambda args, limits: Ours("gather", args, limits),
+    "flashinfer": lambda args, limits: Ours("flashinfer", args, limits),
+    "vllm": lambda args, limits: VLLM(args, in_process=True, **matched(limits)),
+    "vllm-flashinfer": lambda args, limits: VLLM(
+        args, in_process=True, attention_backend="FLASHINFER", **matched(limits)
+    ),
+    "vllm-default": lambda args, limits: VLLM(args, in_process=False),
 }
 FIXED = {
     "1 x 128": [128],
@@ -52,31 +70,31 @@ FIXED = {
 }
 
 
-def model_path():
+def model_path(name):
     from huggingface_hub import snapshot_download
 
-    return snapshot_download("Qwen/Qwen3-0.6B")
+    return snapshot_download(name)
 
 
 class Ours:
-    def __init__(self, attention, tiny):
+    def __init__(self, attention, args, limits):
         import torch
 
         from engine import Engine
         from model import Config, Qwen3
 
-        if tiny:
+        if args.tiny:
             torch.manual_seed(0)  # every engine has to get the same model
             model = Qwen3(Config(150000, 48, 96, 2, 4, 2, 64, 1e-6, 1e6, 40960, True)).eval()
         else:
-            model = Qwen3.load(model_path())
+            model = Qwen3.load(model_path(args.model))
         on_gpu = torch.cuda.is_available()
         self.engine = Engine(
             model,
-            num_pages=KV_TOKENS // PAGE_SIZE,
+            num_pages=limits["kv"] // PAGE_SIZE,
             page_size=PAGE_SIZE,
-            token_budget=TOKEN_BUDGET,
-            max_running=MAX_RUNNING,
+            token_budget=limits["budget"],
+            max_running=limits["running"],
             attention=attention,
             graphs=True,
             overlap=True,
@@ -99,12 +117,12 @@ class Ours:
 
 
 class VLLM:
-    def __init__(self, in_process, **options):
+    def __init__(self, args, in_process, **options):
         # By default, vLLM schedules in a second process.
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = str(int(not in_process))
         from vllm import LLM
 
-        self.engine = LLM(model_path(), dtype="bfloat16", **options).llm_engine
+        self.engine = LLM(model_path(args.model), dtype="bfloat16", **options).llm_engine
         config = self.engine.vllm_config
         print(
             f"block size {config.cache_config.block_size}, blocks {config.cache_config.num_gpu_blocks},"
@@ -145,15 +163,12 @@ class VLLM:
 # ----------------------------------------------------------------------- tests
 
 
-def run(engine, jobs, seed):
-    """jobs: [(arrival time, prompt length, output length), ...], by arrival time.
+def run(engine, jobs):
+    """jobs: [(arrival time, prompt, output length), ...], by arrival time.
 
     Returns one [(time, token), ...] per job. Times are in seconds from the start.
     """
-    # The seed changes the prompts. If the warm-up had the same ones, vLLM's prefix cache
-    # would skip the prefill. The ids leave out Qwen's special tokens at the end.
-    rng = random.Random(seed)
-    pending = deque((at, [rng.randrange(150000) for _ in range(n)], out) for at, n, out in jobs)
+    pending = deque(jobs)
     outputs = {}
     start = time.perf_counter()
     while pending or engine.busy():
@@ -199,36 +214,77 @@ def summarize(jobs, outputs):
     }
 
 
-def make_tests(args):
-    """{test name: jobs}"""
+def make_tests(args, seed):
+    """{test name: jobs}. The seed changes the prompts, but not their lengths or arrival times.
+
+    If two runs had the same prompts, vLLM's prefix cache would skip the prefill.
+    """
     tests = {}
-    rng = random.Random(0)
+    rng, ids = random.Random(0), random.Random(seed)
     scale = 16 if args.tiny else 1
+
+    def job(at, prompt_length, output_length):
+        # The ids leave out Qwen's special tokens at the end.
+        prompt = [ids.randrange(150000) for _ in range(prompt_length // scale)]
+        return at, prompt, output_length // scale
+
+    def mixed(at):
+        return job(at, rng.randint(32, 1024), rng.randint(32, 256))
+
     if "fixed" in args.tests:
         for name, lengths in FIXED.items():
-            tests[name] = [(0, n // scale, 128 // scale) for n in lengths]
-
-    def mixed():
-        return rng.randint(32, 1024) // scale, rng.randint(32, 256) // scale
-
+            tests[name] = [job(0, n, 128) for n in lengths]
     if "all-at-once" in args.tests:
-        tests["all at once"] = [(0, *mixed()) for _ in range(200 // scale)]
+        tests["all at once"] = [mixed(0) for _ in range(200 // scale)]
+    if "sharegpt" in args.tests:
+        # Here the seed picks other conversations, so the lengths do change.
+        chats = json.loads(Path(args.sharegpt).read_text())
+        random.Random(seed).shuffle(chats)
+        tests["sharegpt"] = [(0, prompt, n) for prompt, n in chats[:300]]
     if "arrivals" in args.tests:
         for rate in args.rates:
             jobs, at = [], 0
             while (at := at + rng.expovariate(rate)) < args.seconds:
-                jobs.append((at, *mixed()))
+                jobs.append(mixed(at))
             tests[f"{rate:g} per second"] = jobs
     return tests
 
 
-def write_text(engine):
+def prepare_sharegpt(args, path):
+    """Save [(prompt, output length), ...], from people's real conversations with a chatbot."""
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+
+    from prompts import chat
+
+    raw = hf_hub_download(
+        "anon8231489123/ShareGPT_Vicuna_unfiltered",
+        "ShareGPT_V3_unfiltered_cleaned_split.json",
+        repo_type="dataset",
+    )
+    talks = [talk["conversations"][:2] for talk in json.loads(Path(raw).read_text())]
+    talks = [t for t in talks if len(t) == 2 and t[0]["from"] == "human"]
+    random.Random(0).shuffle(talks)
+    tokenizer = Tokenizer.from_file(str(Path(model_path(args.model)) / "tokenizer.json"))
+    chats = []
+    for question, answer in talks[:12000]:
+        prompt = tokenizer.encode(chat(question["value"])).ids
+        n = len(tokenizer.encode(answer["value"]).ids)
+        # The same limits as in vLLM's own benchmark.
+        if len(prompt) >= 4 and n >= 4 and len(prompt) <= 1024 and len(prompt) + n <= 2048:
+            chats.append((prompt, n))
+    path.write_text(json.dumps(chats))
+    lengths = [sorted(len(p) for p, _ in chats), sorted(n for _, n in chats)]
+    print(f"{len(chats)} conversations, median prompt {lengths[0][len(chats) // 2]}, output {lengths[1][len(chats) // 2]}")
+
+
+def write_text(engine, args):
     """Answer a few normal prompts. Returns one list of tokens per prompt."""
     from tokenizers import Tokenizer
 
     from prompts import PROMPTS, chat
 
-    tokenizer = Tokenizer.from_file(str(Path(model_path()) / "tokenizer.json"))
+    tokenizer = Tokenizer.from_file(str(Path(model_path(args.model)) / "tokenizer.json"))
     ends = {tokenizer.token_to_id(token) for token in ("<|im_end|>", "<|endoftext|>")}
     outputs = {engine.add(tokenizer.encode(chat(prompt)).ids, 128): [] for prompt in PROMPTS}
     while engine.busy():
@@ -256,22 +312,32 @@ def report_text(results):
 
 
 def worker(args):
-    engine = ENGINES[args.worker](args.tiny)
+    engine = make_engine(args.worker, args)
     if "text" in args.tests:
         print(f"\n======== {args.worker} ========")
-        text = write_text(engine)
+        text = write_text(engine, args)
         with open(args.results, "a") as file:
             print(json.dumps({"engine": args.worker, "text": text}), file=file)
     with open(args.results, "a") as file:
-        for test, jobs in make_tests(args).items():
+        warm = False
+        first = 1000 * args.round  # no seed is used twice in a round, or in two rounds
+        for test, jobs in make_tests(args, first).items():
             # Our engine compiles and records graphs when it first needs them.
-            run(engine, jobs, seed=1)
-            gc.collect()
-            gc.freeze()  # vLLM does this too. Pauses would show up in the p99
-            before = engine.stats()
-            outputs = run(engine, jobs, seed=2)
-            result = summarize(jobs, outputs) | {k: v - before[k] for k, v in engine.stats().items()}
-            print(json.dumps({"engine": args.worker, "test": test, **result}), file=file, flush=True)
+            if "per second" not in test:
+                run(engine, jobs)
+            elif not warm:
+                run(engine, make_tests(argparse.Namespace(**vars(args) | {"tests": ["all-at-once"]}), first)["all at once"])
+                # Requests that finish one after the other, to go through all batch sizes.
+                run(engine, [(0, [i] * 32, 40 + 3 * i) for i in range(LIMITS["running"])])
+                warm = True
+            for repeat in range(1, args.repeats + 1):
+                jobs = make_tests(args, first + repeat)[test]
+                gc.collect()
+                gc.freeze()  # vLLM does this too. Pauses would show up in the p99
+                before = engine.stats()
+                outputs = run(engine, jobs)
+                result = summarize(jobs, outputs) | {k: v - before[k] for k, v in engine.stats().items()}
+                print(json.dumps({"engine": args.worker, "test": test, **result}), file=file, flush=True)
             print(f"{args.worker}: {test} done", flush=True)
 
 
@@ -280,41 +346,89 @@ def report(results):
     columns += ["graphs", "preemptions", "same start"]
     print("\nTimes in ms. graphs and preemptions: how many happened while timing, ours only.")
     print("same start: requests whose first token is the same as in the first engine listed.")
+    print("With several runs: the median, and below it the lowest and highest.")
     for test in dict.fromkeys(r["test"] for r in results):
-        rows = [r for r in results if r["test"] == test]
-        print(f"\n{test}\n{'':<17}" + "".join(f"{c:>15}" for c in columns))
-        for r in rows:
-            r["same start"] = sum(a == b for a, b in zip(r["start"], rows[0]["start"])) / len(r["start"])
-            cells = [r.get(c) for c in columns]
-            cells = ["-" if x is None else str(x) if isinstance(x, int) else f"{x:.2f}" for x in cells]
-            print(f"{r['engine']:<17}" + "".join(f"{x:>15}" for x in cells))
+        rows = {}
+        for r in results:
+            if r["test"] == test:
+                rows.setdefault(r["engine"], []).append(r)
+        width = max(map(len, rows)) + 2
+        print(f"\n{test}\n{'':<{width}}" + "".join(f"{c:>16}" for c in columns))
+        for name, runs in rows.items():
+            for r, expected in zip(runs, next(iter(rows.values()))):
+                same = [a == b for a, b in zip(r["start"], expected["start"])]
+                r["same start"] = sum(same) / len(same)
+            cells, ranges = [], []
+            for c in columns:
+                values = sorted(r[c] for r in runs if r.get(c) is not None)
+                cells.append(f"{statistics.median(values):.2f}" if values else "-")
+                ranges.append(f"{values[0]:.2f}-{values[-1]:.2f}" if values else "")
+            print(f"{name:<{width}}" + "".join(f"{x:>16}" for x in cells))
+            if len(runs) > 1:
+                print(f"{f'  {len(runs)} runs':<{width}}" + "".join(f"{x:>16}" for x in ranges))
+
+
+def run_and_watch_memory(command):
+    """Run a worker. Returns (its exit code, the most GPU memory in use meanwhile, in GiB).
+
+    Asks the driver, which sees all processes and everything they reserve. And from here, so
+    that it takes no time from the engine.
+    """
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        gpu = pynvml.nvmlDeviceGetHandleByIndex(0)
+    except Exception:  # no GPU
+        return subprocess.run(command).returncode, None
+    process, peak = subprocess.Popen(command), 0
+    while process.poll() is None:
+        peak = max(peak, pynvml.nvmlDeviceGetMemoryInfo(gpu).used)
+        time.sleep(0.2)
+    return process.returncode, peak / 2**30
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=list(ENGINES))
-    parser.add_argument("--tests", nargs="+", choices=["text", "fixed", "all-at-once", "arrivals"], default=["fixed", "all-at-once"])
-    parser.add_argument("--rates", nargs="+", type=float, default=[2, 4, 8, 16])
-    parser.add_argument("--seconds", type=float, default=20, help="how long requests keep arriving")
+    parser.add_argument("--engines", nargs="+", default=list(ENGINES))
+    parser.add_argument("--tests", nargs="+", choices=["text", "fixed", "all-at-once", "sharegpt", "arrivals"], default=["fixed", "all-at-once"])
+    parser.add_argument("--rates", nargs="+", type=float, default=[2, 8, 16])
+    parser.add_argument("--seconds", type=float, default=60, help="how long requests keep arriving")
+    parser.add_argument("--rounds", type=int, default=1, help="how often to start every engine")
+    parser.add_argument("--repeats", type=int, default=1, help="how often to time each test in a round")
+    parser.add_argument("--model", default="Qwen/Qwen3-0.6B")
     parser.add_argument("--tiny", action="store_true")
-    parser.add_argument("--worker", choices=ENGINES, help=argparse.SUPPRESS)
+    parser.add_argument("--worker", help=argparse.SUPPRESS)
+    parser.add_argument("--round", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--sharegpt", help=argparse.SUPPRESS)
     parser.add_argument("--results", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
         return worker(args)
 
-    results = Path(tempfile.mkdtemp()) / "results.jsonl"
+    folder = Path(tempfile.mkdtemp())
+    results, sharegpt = folder / "results.jsonl", folder / "sharegpt.json"
     results.touch()
-    failed = []
-    for name in args.engines:
-        command = [sys.executable, "-u", __file__, *sys.argv[1:], "--worker", name, "--results", str(results)]
-        if subprocess.run(command).returncode:
-            failed.append(name)  # the others are still worth having
+    if "sharegpt" in args.tests:
+        prepare_sharegpt(args, sharegpt)
+    failed, peaks = [], {}
+    # All engines once, then all again: if the machine slows down, it doesn't hit just one.
+    for round in range(1, args.rounds + 1):
+        for name in args.engines:
+            command = [sys.executable, "-u", __file__, *sys.argv[1:], "--worker", name, "--round", str(round)]
+            code, peak = run_and_watch_memory([*command, "--results", str(results), "--sharegpt", str(sharegpt)])
+            peaks[name] = max(peak or 0, peaks.get(name, 0))
+            if code:
+                failed.append(name)  # the others are still worth having
     results = [json.loads(line) for line in results.read_text().splitlines()]
     if texts := [r for r in results if "text" in r]:
         report_text(texts)
     if timings := [r for r in results if "test" in r]:
         report(timings)
+    if any(peaks.values()):
+        print("\nPeak GPU memory in GiB, warm-up included:")
+        for name, peak in peaks.items():
+            print(f"{peak:>6.2f}  {name}")
     if failed:
         sys.exit(f"\nfailed: {', '.join(failed)}")
 

@@ -53,7 +53,7 @@ def bench(args: str = ""):
     shell("pytest -q --show-capture=no -k on_gpu test_engine.py")
 
 
-@app.function(timeout=30 * 60, **RESOURCES)
+@app.function(timeout=60 * 60, **RESOURCES)
 def compare(args: str = ""):
     shell(f"python -u compare.py {args}")
 
@@ -61,3 +61,29 @@ def compare(args: str = ""):
 @app.function(timeout=8 * 60, **RESOURCES)
 def text(args: str = ""):
     shell(f"python -u compare.py --tests text {args}")
+
+
+@app.function(timeout=20 * 60, **RESOURCES)
+def profile(args: str = ""):
+    shell(f"python -u profile_engines.py {args}")
+
+
+# The commit before the attention became swappable is in old/, see modal_run.py.
+VERSIONS = "for i in 1 2; do for d in old .; do echo == $d; (cd $d && python -u bench.py --settings baseline everything); done; done"
+
+
+@app.function(timeout=25 * 60, **RESOURCES)
+def torch214():
+    shell(VERSIONS)
+
+
+newer_torch = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("torch==2.16.0", "numpy", "safetensors", "huggingface_hub")
+    .add_local_dir(".", "/root/repo", ignore=[".git", "**/__pycache__"])
+)
+
+
+@app.function(timeout=25 * 60, image=newer_torch, **RESOURCES)
+def torch216():
+    shell(VERSIONS)

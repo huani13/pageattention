@@ -11,6 +11,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 4 | 2026-12-31 | Was the compiled attention the slow part? | Yes. Without it, compile helps everywhere. All three together: 2.7x to 4.1x faster with one request, 2 to 5% with 16 or 64. |
 | 5 | 2026-12-31 | With graphs, overlap and compile on, what does FlashInfer give over gather? | Faster decode in every case: 1.2x and 1.8x with one request, 5.1x with 16 and 5.8x with 64. |
 | 6 | 2026-12-31 | How close is our engine to vLLM? | With the same limits and the same kernel (FlashInfer): decode steps 8 to 11% slower, throughput with 200 requests 4% lower. With gather: 7.5x lower. |
+| 7 | 2026-12-31 | And when requests arrive over time? | All engines keep up with 16 requests per second. Against vLLM with the same kernel and limits, our tokens come 11 to 15% slower, and the first token takes 2 to 7 ms longer. |
 
 ---
 
@@ -528,6 +529,66 @@ At least 95% of the requests start with the same token as with gather, in every 
 
 ```bash
 python modal_run.py compare   # $0.27, 12 minutes
+```
+
+---
+
+## 7. Requests arriving over time (2026-12-31)
+
+### Question
+
+Experiment 6 ran everything at once. What does a user notice when requests arrive at random
+moments, as on a server?
+
+### Setup
+
+- As in experiment 6, without gather: it can't keep up beyond about 3 requests per second.
+- Requests arrive for 60 seconds, at random moments with a fixed average rate. Prompts are 32 to
+  1024 tokens, outputs 32 to 256. All engines get the same requests at the same times.
+- 113 requests at 2 per second, 491 at 8, 972 at 16. Our engine reached 2900 tokens/s in
+  experiment 6, so that is a load of about 10, 40 and 80%.
+- Peak GPU memory is what the driver reports, warm-up included.
+
+### Results
+
+Time to the first token in ms, p50 / p99:
+
+| Engine | 2 per second | 8 per second | 16 per second |
+|---|---|---|---|
+| flashinfer | 31.8 / 49.3 | 33.0 / 70.3 | 41.7 / 87.7 |
+| vllm | 23.9 / 38.8 | 25.4 / 49.9 | 46.7 / 124.0 |
+| vllm-flashinfer | 25.0 / 41.2 | 27.2 / 58.1 | 40.0 / 84.9 |
+| vllm-default | 22.9 / 35.7 | 27.4 / 51.5 | 46.3 / 87.3 |
+
+Time per token after the first in ms, p50 / p99:
+
+| Engine | 2 per second | 8 per second | 16 per second |
+|---|---|---|---|
+| flashinfer | 4.74 / 5.39 | 6.08 / 7.68 | 10.18 / 12.80 |
+| vllm | 4.23 / 4.98 | 5.53 / 7.21 | 11.52 / 16.38 |
+| vllm-flashinfer | 4.12 / 4.77 | 5.37 / 7.02 | 9.18 / 11.92 |
+| vllm-default | 4.26 / 5.00 | 5.62 / 7.26 | 10.82 / 14.33 |
+
+Peak GPU memory: flashinfer 9.4 GiB, vllm 9.3, vllm-flashinfer 9.8, vllm-default 21.2.
+
+### What we learned
+
+- **All four keep up at every rate,** so tokens/s only shows the load here (278, 1157 and 2272).
+- **Same kernel, same limits:** our tokens come 11 to 15% slower than vLLM's, and the first one
+  1.7 to 6.8 ms later (p50). At 16 per second the first token is nearly equal.
+- **Under high load the kernel decides more than the engine.** At 16 per second our engine beats
+  vLLM with FlashAttention, by 12% per token and by 36 ms in the p99 of the first token.
+- **vLLM's larger default limits don't pay off here.** They matter when requests queue up.
+
+### Limits
+
+- One run per rate. At 2 per second, the p99 is about the slowest single request.
+- Requests are only handed to the engine between two steps, for all engines.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --tests arrivals --engines flashinfer vllm vllm-flashinfer vllm-default   # $0.38
 ```
 
 ---
