@@ -1,10 +1,10 @@
-"""Qwen3 in plain PyTorch, with attention that reads a paged KV cache.
+"""Qwen3 in plain PyTorch. The attention itself, which reads a paged KV cache, is in attention.py.
 
 Shape letters used below:
     N   new tokens in this step, all requests packed back to back
-    B   requests in an attention group
-    T   new tokens per request in that group
-    P   pages per request in that group (padded to the longest)
+    B   requests that are attended together
+    T   new tokens per request, among those
+    P   pages per request, among those (padded to the longest)
     S   page size, in tokens
     D   head dimension
 """
@@ -12,6 +12,7 @@ Shape letters used below:
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.fx.experimental._config
@@ -58,27 +59,13 @@ class PagedKVCache:
 
 
 @dataclass
-class Group:
-    """Requests with the same number of new tokens, so attention needs no query padding.
-
-    Its tokens are rows [start : start + B * T] of the packed batch.
-    """
-
-    start: int
-    B: int
-    T: int
-    page_table: torch.Tensor  # [B, P] page ids in logical order
-    mask: torch.Tensor  # [B, 1, T, P * S] True = may attend
-
-
-@dataclass
 class Batch:
     tokens: torch.Tensor  # [N]
     positions: torch.Tensor  # [N] position of each token inside its own request
     write_page: torch.Tensor  # [N] page that receives this token's K/V
     write_offset: torch.Tensor  # [N] slot inside that page
     last: torch.Tensor  # [num requests] row of each request's last new token
-    groups: list[Group]
+    attention: Any  # the plan of an algorithm in attention.py
 
 
 def apply_rope(x, cos, sin):
@@ -111,20 +98,6 @@ class Attention(nn.Module):
         v_pool[page, offset] = self.v_proj(x).unflatten(-1, (self.kv_heads, self.D))
         return apply_rope(q, cos, sin)
 
-    def attend(self, q, page_table, mask, k_pool, v_pool):
-        """Attention for one group. q: [B * T, q_heads, D]. Returns [B * T, q_heads * D]."""
-        q = q.unflatten(0, (page_table.shape[0], mask.shape[2])).transpose(1, 2)
-        k = self.gather(k_pool, page_table)
-        v = self.gather(v_pool, page_table)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return out.transpose(1, 2).flatten(2).flatten(0, 1)
-
-    def gather(self, pool, page_table):
-        # This copy is the price of pure PyTorch. FlashInfer reads pages in place.
-        x = pool[page_table]  # [B, P, S, kv_heads, D]
-        x = x.flatten(1, 2).transpose(1, 2)  # [B, kv_heads, P * S, D]
-        return x.repeat_interleave(self.q_heads // self.kv_heads, dim=1)
-
 
 class MLP(nn.Module):
     def __init__(self, cfg):
@@ -146,13 +119,10 @@ class Block(nn.Module):
         self.mlp = MLP(cfg)
 
     def forward(self, x, batch, k_pool, v_pool, cos, sin, compiled=False):
-        before, attend, after = COMPILED if compiled else PLAIN
+        before, after = COMPILED if compiled else PLAIN
         q = before(self, x, cos, sin, batch.write_page, batch.write_offset, k_pool, v_pool)
-        outs = [
-            attend(self.self_attn, q[g.start : g.start + g.B * g.T], g.page_table, g.mask, k_pool, v_pool)
-            for g in batch.groups
-        ]
-        return after(self, x, torch.cat(outs))
+        out = batch.attention.attend(q, k_pool, v_pool)
+        return after(self, x, out)
 
     def before(self, x, *args):
         """Everything in front of the attention, and the K/V write."""
@@ -176,10 +146,9 @@ class Block(nn.Module):
 
 # Otherwise sizes that are equal by chance in the first call are assumed to be always equal.
 torch.fx.experimental._config.use_duck_shape = False
-PLAIN = (Block.before, Attention.attend, Block.after)
+PLAIN = (Block.before, Block.after)
 COMPILED = (
     torch.compile(Block.before, dynamic=True, fullgraph=True),
-    Attention.attend,
     torch.compile(Block.after, dynamic=True, fullgraph=True),
 )
 
@@ -224,6 +193,7 @@ class Qwen3(nn.Module):
         angles = batch.positions[:, None, None] * freqs  # [N, 1, D / 2]
         cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
 
+        batch.attention.start()
         for i, layer in enumerate(self.layers):
             x = layer(x, batch, cache.k[i], cache.v[i], cos, sin, compiled)
 

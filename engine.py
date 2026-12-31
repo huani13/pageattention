@@ -18,8 +18,9 @@ from dataclasses import dataclass, field
 
 import torch
 
+from attention import ALGORITHMS, Span
 from graphs import DecodeGraphs, to_device
-from model import Batch, Group, PagedKVCache
+from model import Batch, PagedKVCache
 
 
 @dataclass
@@ -58,6 +59,7 @@ class Engine:
         token_budget=512,
         max_running=64,
         stop_ids=(),
+        attention="gather",
         graphs=False,
         overlap=False,
         compiled=False,
@@ -67,12 +69,15 @@ class Engine:
         weight = model.embed_tokens.weight
         self.model = model
         self.device = weight.device
-        # One extra page that no request ever gets, for the padding rows of CUDA graphs.
+        # One extra page that no request ever gets. Padding rows of CUDA graphs need
+        # somewhere to write their K/V.
         self.cache = PagedKVCache(model.cfg, num_pages + 1, page_size, weight.device, weight.dtype)
+        self.algorithm = ALGORITHMS[attention](model.cfg, self.cache)
         self.compiled = compiled
         self.graphs = None
         if graphs:
-            self.graphs = DecodeGraphs(model, self.cache, dummy_page=num_pages, compiled=compiled)
+            padding = [0, 0, num_pages, 0], Span(new=1, length=1, pages=[num_pages])
+            self.graphs = DecodeGraphs(model, self.cache, self.algorithm, padding, compiled)
         self.num_pages = num_pages
         self.page_size = page_size
         self.token_budget = token_budget
@@ -179,7 +184,7 @@ class Engine:
                 scheduled.append((req, n))
                 budget -= n
 
-        # build_batch wants single tokens first. Decodes already are, but a
+        # Gather and find_unknown_tokens want single tokens first. Decodes already are, but a
         # prefill chunk can be 1 token long too, so sort (stable) to be sure.
         return sorted(scheduled, key=lambda item: item[1] > 1)
 
@@ -220,7 +225,8 @@ class Engine:
         unknown = self.find_unknown_tokens(scheduled)
         # Prefill chunks come in too many shapes to record. A step with any runs normally.
         if self.graphs and all(n == 1 for _, n in scheduled):
-            return self.graphs.run([self.decode_row(req) for req, _ in scheduled], unknown)
+            rows = [self.decode_row(req) for req, _ in scheduled]
+            return self.graphs.run(rows, self.spans(scheduled), unknown)
         batch = self.build_batch(scheduled)
         if unknown:
             rows, values = unknown
@@ -242,7 +248,15 @@ class Engine:
     def decode_row(self, req):
         """One request's input for DecodeGraphs.run."""
         pos, S = req.num_computed, self.page_size
-        return [req.tokens[pos] or 0, pos, req.pages[pos // S], pos % S, *req.pages[: self.pages_for(pos + 1)]]
+        return [req.tokens[pos] or 0, pos, req.pages[pos // S], pos % S]
+
+    def spans(self, scheduled):
+        """What the attention needs to know about each request."""
+        lengths = [req.num_computed + n for req, n in scheduled]
+        return [
+            Span(n, length, req.pages[: self.pages_for(length)])
+            for (req, n), length in zip(scheduled, lengths)
+        ]
 
     def build_batch(self, scheduled):
         S = self.page_size
@@ -258,38 +272,14 @@ class Engine:
         def tensor(x):
             return to_device(x, self.device)
 
-        positions = tensor(positions)
-
-        # All single-token requests share one group; each longer chunk gets its own.
-        singles = [req for req, n in scheduled if n == 1]
-        groups = []
-        if singles:
-            groups.append(self.build_group(0, singles, 1, positions))
-        start = len(singles)
-        for req, n in scheduled[len(singles) :]:
-            groups.append(self.build_group(start, [req], n, positions))
-            start += n
-
         return Batch(
             tokens=tensor(tokens),
-            positions=positions,
+            positions=tensor(positions),
             write_page=tensor(write_page),
             write_offset=tensor(write_offset),
             last=tensor(last),
-            groups=groups,
+            attention=self.algorithm.plan(self.spans(scheduled)),
         )
-
-    def build_group(self, start, reqs, T, positions):
-        used = [r.pages[: self.pages_for(r.num_computed + T)] for r in reqs]
-        P = max(len(pages) for pages in used)
-        # Pad short page tables with page 0. The mask hides it.
-        table = to_device([p + [0] * (P - len(p)) for p in used], self.device)
-
-        # Token at position p may see positions 0..p. That one rule covers
-        # causality, the unused end of the last page, and padded pages.
-        pos = positions[start : start + len(reqs) * T].view(len(reqs), 1, T, 1)
-        mask = torch.arange(P * self.page_size, device=self.device) <= pos
-        return Group(start, len(reqs), T, table, mask)
 
     def update(self, step):
         """Wait for a step's tokens and hand them out."""

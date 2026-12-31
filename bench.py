@@ -26,6 +26,8 @@ SETTINGS = {
     "graphs + overlap": dict(graphs=True, overlap=True),
     "graphs + compiled": dict(graphs=True, compiled=True),
     "everything": dict(graphs=True, overlap=True, compiled=True),
+    "flashinfer": dict(attention="flashinfer"),
+    "flashinfer everything": dict(attention="flashinfer", graphs=True, overlap=True, compiled=True),
 }
 
 # Prompt lengths, from mostly launching kernels to mostly copying pages.
@@ -96,7 +98,7 @@ def main():
 
     print(f"torch {torch.__version__} on {torch.cuda.get_device_name() if device == 'cuda' else 'cpu'}\n")
     print(
-        f"{'workload':<11}{'settings':<19}{'first tokens ms':>16}{'decode p50 ms':>15}{'p99 ms':>9}"
+        f"{'workload':<11}{'settings':<23}{'first tokens ms':>16}{'decode p50 ms':>15}{'p99 ms':>9}"
         f"{'launch ms':>11}{'steps':>7}{'warm-up s':>11}{'same tokens':>13}"
     )
     for workload, lengths in workloads.items():
@@ -114,7 +116,7 @@ def main():
             pairs = [pair for a, b in zip(outputs, baseline) for pair in zip(a, b)]
             same = sum(a == b for a, b in pairs) / len(pairs)
             print(
-                f"{workload:<11}{name:<19}{first_tokens * 1e3:>16.1f}{statistics.median(decode) * 1e3:>15.2f}"
+                f"{workload:<11}{name:<23}{first_tokens * 1e3:>16.1f}{statistics.median(decode) * 1e3:>15.2f}"
                 f"{sorted(decode)[int(len(decode) * 0.99)] * 1e3:>9.2f}{statistics.median(launches) * 1e3:>11.2f}"
                 f"{len(decode):>7}{warmup:>11.1f}{same:>13.1%}",
                 flush=True,

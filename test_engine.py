@@ -13,9 +13,10 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from attention import ALGORITHMS, Span, slow_paged_attention
 from engine import Engine
 from graphs import round_up
-from model import COMPILED, Qwen3
+from model import COMPILED, Config, PagedKVCache, Qwen3
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +69,11 @@ SETTINGS = {
     "compiled": dict(compiled=True),
     "everything": dict(compiled=True, overlap=True, graphs=True, token_budget=40, max_running=8),
 }
+# On a CPU this runs slow_paged_attention, so it tests the page lists and not the kernel.
+FLASHINFER_SETTINGS = {
+    f"flashinfer_{name}": dict(SETTINGS[name], attention="flashinfer")
+    for name in ("default", "small_chunks", "graphs", "overlap_graphs_preemption")
+}
 
 
 needs_compiler = pytest.mark.skipif(
@@ -77,13 +83,17 @@ needs_compiler = pytest.mark.skipif(
 
 @pytest.mark.parametrize(
     "name",
-    [pytest.param(n, marks=needs_compiler) if "compiled" in s else n for n, s in SETTINGS.items()],
+    [
+        pytest.param(n, marks=needs_compiler) if "compiled" in s else n
+        for n, s in (SETTINGS | FLASHINFER_SETTINGS).items()
+    ],
 )
 def test_matches_reference(models, name):
     check_against_reference(*models, name)
 
 
-# Real CUDA graphs, kernels and memory. float32 is what every GPU kernel supports.
+# Real CUDA graphs, kernels and memory. In float32, which FlashInfer doesn't have: it has its
+# own tests below.
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("name", SETTINGS)
 def test_matches_reference_on_gpu(models, name):
@@ -98,7 +108,7 @@ def check_against_reference(reference, model, name):
         ([rng.randrange(199) for _ in range(rng.choice([1, 2, 7, 16, 17, 33, 60]))], rng.randint(1, 30))
         for _ in range(14)
     ]
-    engine = Engine(model, **SETTINGS[name])
+    engine = Engine(model, **(SETTINGS | FLASHINFER_SETTINGS)[name])
 
     outputs, pending = {}, list(jobs)
     while pending or engine.has_work():
@@ -118,6 +128,96 @@ def check_against_reference(reference, model, name):
         assert engine.num_preemptions > 0
     if engine.graphs:
         assert len(engine.graphs.graphs) > 1  # several shapes, recorded and replayed
+
+
+def random_spans(rng, page_size, num_pages, new):
+    """One request per entry of new, with that many new tokens and random pages of its own."""
+    free = rng.sample(range(num_pages), num_pages)
+    spans = []
+    for n in new:
+        length = n + rng.randrange(5 * page_size)
+        spans.append(Span(n, length, [free.pop() for _ in range(-(-length // page_size))]))
+    return spans
+
+
+@torch.inference_mode()
+def check_attention(name, device, dtype, tolerance):
+    """Compare an algorithm with slow_paged_attention, also when a graph is replayed."""
+    cfg = Config(199, 48, 96, 1, 4, 2, 64, 1e-6, 1e6, 512, True)
+    cache = PagedKVCache(cfg, 100, 16, device, dtype)
+    k_pool, v_pool = cache.k[0].normal_(), cache.v[0].normal_()
+    algorithm = ALGORITHMS[name](cfg, cache)
+    rng = random.Random(3)
+
+    def check(out, q, spans):
+        slow = ALGORITHMS["flashinfer"](cfg, PagedKVCache(cfg, 1, 16, "cpu", dtype)).plan(spans)
+        expected = slow_paged_attention(q.double(), k_pool.double(), v_pool.double(), *slow.lists)
+        error = (out.double() - expected).abs().max() / expected.abs().max()
+        assert error < tolerance
+
+    for new in [(1,), (1, 1, 1), (40,), (1, 1, 7, 33), (16, 17)]:
+        spans = random_spans(rng, 16, 100, new)
+        q = torch.randn(sum(new), 4, 64, device=device, dtype=dtype)
+        plan = algorithm.plan(spans)
+        plan.start()
+        check(plan.attend(q, k_pool, v_pool), q, spans)
+
+    # Record a plan with one batch, then load others into it.
+    for B in (1, 3, 8):
+        q = torch.empty(B, 4, 64, device=device, dtype=dtype)
+        plan = algorithm.graph_plan(B, algorithm.graph_key([Span(1, 1, [0] * 5)]))
+
+        def run():
+            plan.start()
+            return plan.attend(q, k_pool, v_pool)
+
+        plan.load([Span(1, 1, [0])] * B)
+        if device == "cuda":
+            for _ in range(2):
+                run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = run()
+        for _ in range(5):
+            spans = random_spans(rng, 16, 100, [1] * B)
+            q.normal_()
+            plan.load(spans)
+            if device == "cuda":
+                graph.replay()
+            else:
+                out = run()
+            check(out, q, spans)
+
+
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_attention(name):
+    check_attention(name, "cpu", torch.float64, 1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_attention_on_gpu(name):
+    check_attention(name, "cuda", torch.bfloat16, 0.02)  # bfloat16 rounds to about 0.4%
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("name", ALGORITHMS)
+@torch.inference_mode()
+def test_load_does_not_wait_for_the_gpu(name):
+    """Waiting would undo the overlap, silently."""
+    cfg = Config(199, 48, 96, 1, 4, 2, 64, 1e-6, 1e6, 512, True)
+    algorithm = ALGORITHMS[name](cfg, PagedKVCache(cfg, 100, 16, "cuda", torch.bfloat16))
+    spans = [Span(1, 20, [i, i + 1]) for i in range(8)]
+    plan = algorithm.graph_plan(8, algorithm.graph_key(spans))
+    plan.load(spans)  # the first one may set things up
+    torch.cuda.synchronize()
+    x = torch.ones(8192, 8192, device="cuda")
+    for _ in range(20):
+        x = x @ x * 1e-4  # keeps the GPU busy for a while
+    busy = torch.cuda.Event()
+    busy.record()
+    plan.load(spans)
+    assert not busy.query()
 
 
 @needs_compiler

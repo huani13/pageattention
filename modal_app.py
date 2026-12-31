@@ -4,9 +4,21 @@ import subprocess
 
 import modal
 
+# FlashInfer's kernels, compiled in advance. Only those for the A10's generation: the full
+# package also has every newer one, and without it FlashInfer would need a CUDA compiler.
+FLASHINFER = "0.7.6.post1"
+KERNELS = " ".join(
+    f"https://github.com/flashinfer-ai/flashinfer/releases/download/v{FLASHINFER}/"
+    f"{name}-{FLASHINFER}%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl"
+    for name in ("flashinfer_jit_cache", "flashinfer_jit_cache_sm80")
+)
+
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("torch==2.16.0", "numpy", "safetensors", "huggingface_hub", "transformers", "pytest")
+    # The versions that vLLM 0.36.0 pins, to compare with it later.
+    .pip_install("torch==2.14.0", f"flashinfer-python=={FLASHINFER}")
+    .pip_install("numpy", "safetensors", "huggingface_hub", "transformers<5.28", "pytest")
+    .run_commands(f"pip install --no-deps {KERNELS}")
     .add_local_dir(".", "/root/repo", ignore=[".git", "**/__pycache__"])
 )
 app = modal.App("pageattention", image=image)
