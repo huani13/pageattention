@@ -1,6 +1,6 @@
 """Run a Modal job without going over a monthly usage limit.
 
-    python modal_run.py test
+    python modal_run.py test | bench
 
 Usage is what Modal has metered this month, credits included. Its numbers can lag, so
 we also keep our own estimate (time x price) and always trust the higher of the two.
@@ -24,7 +24,7 @@ APP = "pageattention"
 # Dollars per hour at full use: A10, 4 CPU cores, 16 GiB. From `modal billing rates`.
 RATE = 0.99 + 4 * 0.0473 + 16 * 0.008
 # Minutes: the timeout in modal_app.py plus startup time.
-MAX_MINUTES = {"test": 15}
+MAX_MINUTES = {"test": 15, "bench": 20}
 POLL_SECONDS = 15
 MODAL = os.environ.get("MODAL_BIN", str(Path(sys.executable).with_name("modal")))
 LEDGER = Path(os.environ.get("MODAL_LEDGER", Path.home() / ".modal_usage.json"))

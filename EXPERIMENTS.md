@@ -7,6 +7,7 @@ Newest experiment last. To add one, copy the template at the end.
 |---|---|---|---|
 | 1 | 2026-12-28 | Can FlexAttention read the paged KV cache, and is it faster than our other two paths? | Yes. Fastest decode in 3 of 4 workloads, within 1 ms of the best in the other. |
 | 2 | 2026-12-31 | Does a compiled K/V write copy the whole cache? | Not ours. It does if K and V share a tensor, or if one function writes to several layers. |
+| 3 | 2026-12-31 | What do CUDA graphs, overlap scheduling and `torch.compile` each give with gather? | One request: graphs make decode 2.2x to 3.2x faster, overlap adds little. 16 or 64 requests: no real gain, and `compiled` makes decode 2.6x to 2.9x slower. |
 
 ---
 
@@ -187,6 +188,99 @@ Measure decode steps with every combination of graphs, overlap and compile.
 ```bash
 python check_write.py
 python modal_run.py test              # on Modal, with the GPU tests: about 1 minute, $0.03
+```
+
+---
+
+## 3. CUDA graphs, overlap scheduling and torch.compile, with gather (2026-12-31)
+
+### Question
+
+How much does each of the three give on real decode steps, alone and together?
+
+### What we changed
+
+`bench.py` runs seven combinations of `graphs`, `overlap` and `compiled` on four workloads.
+
+### Setup
+
+- NVIDIA A10 on Modal, torch 2.16.0+cu132, Qwen3-0.6B in bf16, gather only
+- Random prompts, 128 output tokens per request, page size 64, token budget 512
+- `16 x 1024` means 16 requests with 1024-token prompts
+- Each case runs twice on one engine and only the second run is timed. Decode steps count only
+  while every request is decoding.
+- Launch: how long Python takes to prepare and launch a step
+- Same tokens: how many output tokens equal the baseline's, position by position
+
+### Results
+
+| Workload | Settings | First tokens ms | Decode p50 ms | p99 ms | Launch ms | Same tokens |
+|---|---|---|---|---|---|---|
+| 1 x 128 | baseline | 18.9 | 17.88 | 22.82 | 17.29 | 100.0% |
+| 1 x 128 | graphs | 20.4 | 5.64 | 5.73 | 0.20 | 100.0% |
+| 1 x 128 | overlap | 36.0 | 17.55 | 17.69 | 17.54 | 100.0% |
+| 1 x 128 | compiled | 20.4 | 17.39 | 17.70 | 16.81 | 54.7% |
+| 1 x 128 | graphs + overlap | 21.1 | 5.54 | 5.67 | 0.34 | 100.0% |
+| 1 x 128 | graphs + compiled | 21.3 | 5.29 | 5.92 | 0.23 | 54.7% |
+| 1 x 128 | everything | 18.7 | 5.20 | 5.46 | 0.29 | 54.7% |
+| 1 x 1024 | baseline | 39.4 | 17.71 | 19.26 | 17.11 | 100.0% |
+| 1 x 1024 | graphs | 42.6 | 8.05 | 8.35 | 0.24 | 100.0% |
+| 1 x 1024 | overlap | 56.1 | 18.11 | 18.43 | 18.09 | 100.0% |
+| 1 x 1024 | compiled | 38.3 | 17.02 | 17.51 | 16.44 | 71.1% |
+| 1 x 1024 | graphs + overlap | 40.1 | 8.02 | 8.39 | 0.31 | 100.0% |
+| 1 x 1024 | graphs + compiled | 39.9 | 10.64 | 11.39 | 0.24 | 71.1% |
+| 1 x 1024 | everything | 39.8 | 10.59 | 11.55 | 0.34 | 71.1% |
+| 16 x 1024 | baseline | 1173.5 | 39.25 | 39.60 | 18.66 | 100.0% |
+| 16 x 1024 | graphs | 1176.7 | 39.79 | 40.07 | 0.32 | 100.0% |
+| 16 x 1024 | overlap | 1159.8 | 38.82 | 39.16 | 38.79 | 100.0% |
+| 16 x 1024 | compiled | 2123.7 | 102.04 | 102.93 | 16.87 | 72.3% |
+| 16 x 1024 | graphs + overlap | 1159.4 | 39.77 | 40.15 | 0.41 | 100.0% |
+| 16 x 1024 | graphs + compiled | 2150.6 | 112.23 | 113.54 | 0.34 | 72.3% |
+| 16 x 1024 | everything | 2133.3 | 112.12 | 113.48 | 0.46 | 72.3% |
+| 64 x 512 | baseline | 3667.7 | 77.98 | 78.51 | 20.62 | 100.0% |
+| 64 x 512 | graphs | 3677.0 | 75.90 | 76.36 | 0.62 | 98.4% |
+| 64 x 512 | overlap | 3630.9 | 77.01 | 78.01 | 76.92 | 100.0% |
+| 64 x 512 | compiled | 8315.6 | 224.90 | 226.59 | 18.42 | 73.6% |
+| 64 x 512 | graphs + overlap | 3609.9 | 75.62 | 76.21 | 0.66 | 98.4% |
+| 64 x 512 | graphs + compiled | 8354.1 | 224.79 | 226.75 | 0.60 | 74.3% |
+| 64 x 512 | everything | 8297.4 | 225.13 | 226.30 | 0.74 | 74.3% |
+
+### What we learned
+
+- **With one request, Python is the slower side.** Launching takes 17.3 of the 17.9 ms. Graphs
+  cut it to 0.2 ms, and the step to 5.6 ms (128 tokens) or 8.1 ms (1024 tokens).
+- **With 16 or 64 requests, the GPU is the slower side.** Launching is 19 to 21 ms of a 39 or
+  78 ms step, so making it cheaper changes little.
+- **Overlap gives at most 3%.** Without graphs and with one request, Python is the bottleneck,
+  and overlap can't make Python faster. With graphs, there is only 0.2 to 0.6 ms left to hide.
+- **`compiled` hurts whenever the cache is large.** Decode takes 102 instead of 39 ms with 16
+  requests, and 225 instead of 78 with 64. Only `1 x 128` gains, 6% on top of graphs. The
+  compiled attention is the likely cause: it is the only part whose work grows with the cache.
+  **Why it is slow is not known yet.**
+- **Overlap alone waits inside the launch** with 16 or 64 requests: it takes as long as the
+  whole step. The GPU is the limit there, so nothing is lost, but we don't know what it waits for.
+
+### Limits
+
+- One run per case, on one GPU, and only fixed batches: no requests arriving over time.
+- `compiled` changes 26 to 45% of the tokens in bf16. After one different token the rest of an
+  output usually differs too, so this doesn't say how often they really disagree. Rounding is
+  the likely reason, since the output matches Hugging Face's in float32 on a small model.
+- Before and after the attention were not timed on their own.
+
+`test_compiled_write_copies_nothing_on_gpu`, corrected after experiment 2, passed in this run.
+
+### Next
+
+1. Leave the attention uncompiled again and keep the rest compiled.
+2. Find out why the compiled attention is slow.
+3. Run the same benchmark with in place, flex and varlen, which don't copy pages.
+
+### Reproduce
+
+```bash
+python bench.py                       # needs a GPU
+python modal_run.py bench             # on Modal: about 9 minutes, $0.19
 ```
 
 ---

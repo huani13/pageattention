@@ -1,4 +1,4 @@
-"""The Modal job: GPU tests. Start it with modal_run.py, which caps the cost."""
+"""The Modal jobs: GPU tests and benchmark. Start them with modal_run.py, which caps the cost."""
 
 import subprocess
 
@@ -19,10 +19,16 @@ def shell(command):
     subprocess.run(command, shell=True, cwd="/root/repo", check=True)
 
 
-# Modal enforces this timeout itself, so it holds even if our side dies.
+# Modal enforces these timeouts itself, so they hold even if our side dies.
 @app.function(timeout=10 * 60, **RESOURCES)
 def test():
     try:
         shell("python -u check_write.py")
     finally:
         shell("pytest -q --show-capture=no --durations=0 -k on_gpu test_engine.py")
+
+
+@app.function(timeout=15 * 60, **RESOURCES)
+def bench():
+    shell("python -u bench.py")
+    shell("pytest -q --show-capture=no -k copies_nothing test_engine.py")
