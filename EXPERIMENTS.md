@@ -12,6 +12,9 @@ Newest experiment last. To add one, copy the template at the end.
 | 5 | 2026-12-31 | With graphs, overlap and compile on, what does FlashInfer give over gather? | Faster decode in every case: 1.2x and 1.8x with one request, 5.1x with 16 and 5.8x with 64. |
 | 6 | 2026-12-31 | How close is our engine to vLLM? | With the same limits and the same kernel (FlashInfer): decode steps 8 to 11% slower, throughput with 200 requests 4% lower. With gather: 7.5x lower. |
 | 7 | 2026-12-31 | And when requests arrive over time? | All engines keep up with 16 requests per second. Against vLLM with the same kernel and limits, our tokens come 11 to 15% slower, and the first token takes 2 to 7 ms longer. |
+| 8 | 2026-12-31 | Where does our gap to vLLM come from? | Decode: the GPU never waits, but we run more matrix multiplications, because vLLM merges the Q, K and V projections, and the two of the MLP. First token: our GPU waits for the CPU to launch kernels. |
+| 9 | 2026-12-31 | Why did gather get slower after experiment 4? | torch 2.14 instead of 2.16: 11 to 14% with 16 or 64 requests. The rewritten attention code costs about 1% or less. |
+| 10 | 2026-12-31 | How much do the numbers move between runs? | About 1% for throughput and decode steps. The 3% throughput gap to vLLM in experiment 6 is real. |
 
 ---
 
@@ -410,7 +413,8 @@ wait for the GPU.
 
 - One run per case, on one GPU.
 - Gather is 9 to 12% slower with 16 and 64 requests than in experiment 4. That could be the older
-  torch or the rewritten attention code. We haven't separated the two.
+  torch or the rewritten attention code. We haven't separated the two. (Later: it was torch, see
+  experiment 9.)
 - The two don't generate the same tokens: 4 to 77% are equal. The prompts are random tokens, and
   after one different token the rest differs too. bfloat16 rounding looks like the cause. With
   four normal prompts, both write normal text, equal in two cases. In the other two, one of them
@@ -509,7 +513,7 @@ At least 95% of the requests start with the same token as with gather, in every 
   gets its tokens half as fast.
 - **Our largest gap is the first token of a short prompt:** 16.6 ms against 8.2 ms. We launch prefill
   kernels one by one, while vLLM uses piecewise CUDA graphs there too. That is the likely cause, not
-  a measured one.
+  a measured one. Experiment 8 confirms it.
 
 ### Limits
 
@@ -589,6 +593,166 @@ Peak GPU memory: flashinfer 9.4 GiB, vllm 9.3, vllm-flashinfer 9.8, vllm-default
 
 ```bash
 python modal_run.py compare --tests arrivals --engines flashinfer vllm vllm-flashinfer vllm-default   # $0.38
+```
+
+---
+
+## 8. Where the gap to vLLM comes from (2026-12-31)
+
+### Question
+
+With the same kernel and limits, our decode steps take 0.3 to 1.5 ms longer than vLLM's, and the
+first token of a short prompt takes twice as long. Why?
+
+### Setup
+
+`profile_engines.py` records every kernel the GPU runs during 40 decode steps and during one
+prefill. "GPU busy" is the time in which at least one kernel ran. The wall time is measured
+without the profiler. Limits, model and GPU as in experiment 6.
+
+### Results
+
+Decode steps, in ms:
+
+| Workload | Engine | Wall | GPU busy | Kernels and copies |
+|---|---|---|---|---|
+| 1 x 128 | flashinfer | 3.92 | 3.93 | 564 |
+| 1 x 128 | vllm-flashinfer | 3.61 | 3.62 | 361 |
+| 64 x 512 | flashinfer | 14.38 | 15.06 | 704 |
+| 64 x 512 | vllm-flashinfer | 12.98 | 13.60 | 390 |
+
+Which kernels make the difference, in ms per step:
+
+| Part | 1 x 128, ours | 1 x 128, vLLM | 64 x 512, ours | 64 x 512, vLLM |
+|---|---|---|---|---|
+| Matrix multiplications in the layers | 2.42 | 2.12 | 3.80 | 2.88 |
+| FlashInfer attention | 0.32 | 0.32 | 9.50 | 9.38 |
+| Writing K/V to the cache | 0.09 | 0.07 | 0.37 | 0.08 |
+
+First token of one request, in ms:
+
+| Prompt | Engine | Wall | GPU busy, with part of the next step |
+|---|---|---|---|
+| 128 tokens | flashinfer | 17.7 | 9.5 |
+| 128 tokens | vllm-flashinfer | 9.1 | 8.3 |
+| 1024 tokens | flashinfer | 35.3 | 29.9 |
+| 1024 tokens | vllm-flashinfer | 29.1 | 28.7 |
+
+Our CPU needs 0.87 ms to launch a decode step with one request and 1.30 ms with 64. The rest of
+the step it waits for the GPU.
+
+### What we learned
+
+- **Decode is limited by the GPU, for both engines.** Faster Python would not help there, because
+  overlap already hides it.
+- **The decode gap is mostly extra matrix multiplications.** We do 7 per layer, vLLM 4: it
+  computes Q, K and V with one merged matrix, and the MLP's gate and up projections with another.
+  That is 0.29 of the 0.31 ms gap with one request, and 0.9 of 1.5 ms with 64.
+- **Writing K/V is slower too:** 0.29 ms more per step with 64 requests. vLLM has its own kernel
+  for it, we use `index_put`.
+- **The first-token gap is launching.** During prefill our GPU is idle about half of the time,
+  waiting for Python. vLLM replays piecewise CUDA graphs there. This was a guess in experiment 6.
+
+### Limits
+
+- One trace per case, in one process each.
+- The traces of the first token also contain part of the next step, so their "GPU busy" is too high.
+- The profiler makes launching slower. That is why we don't quote wall times from it.
+
+### Next
+
+- Merge the projections when loading the weights: small change, and it should close most of the
+  decode gap.
+- CUDA graphs for prefill, for the first token of short prompts.
+
+### Reproduce
+
+```bash
+python modal_run.py profile   # $0.12
+```
+
+---
+
+## 9. Gather on two versions of torch (2026-12-31)
+
+### Question
+
+In experiment 5, gather was 9 to 12% slower than in experiment 4. Was it the older torch, or our
+rewrite that made the attention swappable?
+
+### Setup
+
+`bench.py` with gather, for commit `ee9105b` (before the rewrite) and for the current code. Each
+combination ran twice, alternating, on an A10.
+
+### Results
+
+Decode p50 in ms with everything on, both runs:
+
+| torch | Code | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|---|
+| 2.14.0 | before | 4.61, 4.68 | 7.35, 7.46 | 42.69, 43.68 | 84.42, 85.32 |
+| 2.14.0 | after | 4.67, 4.71 | 7.42, 7.49 | 43.43, 43.82 | 85.29, 85.53 |
+| 2.16.0 | before | 4.65, 4.70 | 7.11, 7.16 | 38.96, 39.06 | 74.28, 74.52 |
+| 2.16.0 | after | 4.69, 4.71 | 7.15, 7.18 | 39.09, 39.14 | 74.53, 74.62 |
+
+### What we learned
+
+- **It was torch.** With 16 and 64 requests, 2.14 is 11 to 14% slower than 2.16.
+- **The rewrite costs about 1% or less.** Launching a step takes 0.07 to 0.13 ms longer, because the page
+  table is now sent separately.
+- FlashInfer hasn't been measured on torch 2.16. So its 5.1x and 5.8x over gather in
+  experiment 5 hold for torch 2.14, and could be smaller on 2.16.
+
+### Reproduce
+
+```bash
+mkdir old && git archive ee9105b | tar -x -C old
+python modal_run.py torch214 && python modal_run.py torch216   # $0.31
+```
+
+---
+
+## 10. Repeating the comparison (2026-12-31)
+
+### Question
+
+Experiment 6 timed everything once. Are differences of a few percent real?
+
+### Setup
+
+The fixed batches and the 200 requests at once, 9 runs per case: every engine was started 3 times,
+in turn, with 3 runs each. Prompts differ between runs, lengths don't.
+
+### Results
+
+Median of 9 runs, with the lowest and highest:
+
+| Engine | 200 requests, tokens/s | Step, 1 x 128 | Step, 1 x 1024 | Step, 16 x 1024 | Step, 64 x 512 |
+|---|---|---|---|---|---|
+| flashinfer | 2910 (2903-2935) | 3.94 (3.91-3.95) | 4.13 (4.10-4.14) | 8.44 (8.38-8.45) | 14.32 (14.21-14.34) |
+| vllm | 2453 (2448-2467) | 3.68 (3.67-3.69) | 3.87 (3.86-3.87) | 8.12 (8.09-8.13) | 13.46 (13.33-13.51) |
+| vllm-flashinfer | 2998 (2989-3006) | 3.60 (3.60-3.62) | 3.78 (3.78-3.79) | 8.00 (7.98-8.01) | 12.96 (12.94-12.98) |
+| vllm-default | 3427 (3413-3437) | 3.69 (3.68-3.70) | 3.88 (3.86-3.90) | 8.13 (8.04-8.16) | 13.47 (13.39-13.55) |
+
+First token of a 128-token prompt: flashinfer 16.0 ms (15.4-17.4), vllm-flashinfer 8.3 ms (7.9-9.9).
+
+### What we learned
+
+- **The gap to vLLM with the same kernel is real but small:** 3% less throughput, and decode steps
+  that take 5 to 10% longer. No two ranges overlap.
+- **Our lead over vLLM with FlashAttention is real too:** 19% more throughput at our limits.
+- One run is enough for throughput and decode steps, within about 1%. The first token of a single
+  request moves more, by 10% or so.
+
+### Limits
+
+- All 9 runs were on the same GPU. Another A10 could shift all engines together.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --engines flashinfer vllm vllm-flashinfer vllm-default --rounds 3 --repeats 3   # $0.44
 ```
 
 ---
