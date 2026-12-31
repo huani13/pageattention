@@ -8,6 +8,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 1 | 2026-12-28 | Can FlexAttention read the paged KV cache, and is it faster than our other two paths? | Yes. Fastest decode in 3 of 4 workloads, within 1 ms of the best in the other. |
 | 2 | 2026-12-31 | Does a compiled K/V write copy the whole cache? | Not ours. It does if K and V share a tensor, or if one function writes to several layers. |
 | 3 | 2026-12-31 | What do CUDA graphs, overlap scheduling and `torch.compile` each give with gather? | One request: graphs make decode 2.2x to 3.2x faster, overlap adds little. 16 or 64 requests: no real gain, and `compiled` makes decode 2.6x to 2.9x slower. |
+| 4 | 2026-12-31 | Was the compiled attention the slow part? | Yes. Without it, compile helps everywhere. All three together: 2.7x to 4.1x faster with one request, 2 to 5% with 16 or 64. |
 
 ---
 
@@ -281,6 +282,79 @@ How much does each of the three give on real decode steps, alone and together?
 ```bash
 python bench.py                       # needs a GPU
 python modal_run.py bench             # on Modal: about 9 minutes, $0.19
+```
+
+---
+
+## 4. Leaving the attention uncompiled (2026-12-31)
+
+### Question
+
+Experiment 3 suggested that compiling the attention makes large batches slow. Is that right?
+
+### What we changed
+
+- `compiled=True` leaves the attention alone again. The K/V write and everything else in a
+  layer are still compiled.
+- Run 1 also dropped a copy of the page table in `graphs.py`, which only the compiled attention
+  seemed to need. That made `graphs` slower with large batches, so run 2 has it back.
+
+### Setup
+
+Same as experiment 3, but only some of the settings. Two runs, on 5 and then 4 settings.
+
+### Results
+
+Decode p50 in ms. Compiling the attention or not (run 1):
+
+| Settings | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|
+| baseline | 18.75 | 18.67 | 39.46 | 78.80 |
+| compiled, attention too (experiment 3) | 17.39 | 17.02 | 102.04 | 224.90 |
+| compiled, attention not | 17.41 | 16.89 | 38.29 | 77.36 |
+
+The page table is a slice of a wider tensor, so its rows have gaps between them (run 1). A
+copy has none (run 2):
+
+| Settings | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|
+| graphs, table with gaps | 5.67 | 8.06 | 44.98 | 87.87 |
+| graphs, table without gaps | 5.74 | 8.17 | 39.79 | 75.77 |
+
+The final version (run 2):
+
+| Settings | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|
+| baseline | 19.09 | 19.31 | 39.66 | 78.11 |
+| graphs | 5.74 | 8.17 | 39.79 | 75.77 |
+| graphs + compiled | 4.88 | 7.30 | 39.11 | 74.52 |
+| everything | 4.66 | 7.11 | 38.86 | 74.10 |
+
+All 14 GPU tests passed in both runs.
+
+### What we learned
+
+- **The compiled attention was the slow part.** Why is still not known.
+- **Compile now helps everywhere:** 11 to 15% on top of graphs with one request, 2% with 16 or 64.
+- **Memory layout matters:** gaps in a small table of page numbers made whole decode steps 13
+  to 16% slower.
+- **Large batches are limited by gather itself.** All three features together save 2 to 5% there.
+
+### Limits
+
+- One run per case, on one GPU. The baseline itself moved between experiment 3 and
+  these runs: by up to 9% with one request and 1% with 16 or 64. So gains of 1 or 2% are
+  close to the noise.
+- Only fixed batches: no requests arriving over time.
+
+### Next
+
+Run the same benchmark with in place, flex and varlen, which don't copy pages.
+
+### Reproduce
+
+```bash
+python modal_run.py bench --settings baseline graphs "graphs + compiled" everything   # $0.12
 ```
 
 ---

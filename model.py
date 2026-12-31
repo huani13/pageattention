@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-import torch._dynamo
 import torch.fx.experimental._config
 import torch.nn.functional as F
 from torch import nn
@@ -165,11 +164,11 @@ class Block(nn.Module):
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
-# torch.compile fuses the many small operations of a layer into a few kernels.
-# Three functions instead of one, because the number of groups changes between steps, and
-# one function around the loop over them would be compiled again for every number.
+# torch.compile fuses the many small operations around the attention into a few kernels.
+# The attention stays as it is: compiled, it made decode steps with 16 or more requests
+# over 2.5x slower (EXPERIMENTS.md, 3).
 # All layers share the compiled code. dynamic=True makes it work for any number of tokens,
-# requests and pages, except that PyTorch compiles separately for sizes of 1.
+# except that PyTorch compiles separately for 1 token.
 #
 # The K/V write in Block.before must stay in place. torch.compile copies the whole cache
 # if K and V share one tensor, or if one function writes to several layers. So keep the
@@ -177,10 +176,12 @@ class Block(nn.Module):
 
 # Otherwise sizes that are equal by chance in the first call are assumed to be always equal.
 torch.fx.experimental._config.use_duck_shape = False
-# The default of 8 versions per function is tight for attend, and one more is an error.
-torch._dynamo.config.recompile_limit = 32
 PLAIN = (Block.before, Attention.attend, Block.after)
-COMPILED = tuple(torch.compile(f, dynamic=True, fullgraph=True) for f in PLAIN)
+COMPILED = (
+    torch.compile(Block.before, dynamic=True, fullgraph=True),
+    Attention.attend,
+    torch.compile(Block.after, dynamic=True, fullgraph=True),
+)
 
 
 class Qwen3(nn.Module):

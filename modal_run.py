@@ -1,6 +1,7 @@
 """Run a Modal job without going over a monthly usage limit.
 
-    python modal_run.py test | bench
+    python modal_run.py test
+    python modal_run.py bench [options of bench.py]
 
 Usage is what Modal has metered this month, credits included. Its numbers can lag, so
 we also keep our own estimate (time x price) and always trust the higher of the two.
@@ -12,6 +13,7 @@ we also keep our own estimate (time x price) and always trust the higher of the 
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -77,9 +79,10 @@ def stop_everything():
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in MAX_MINUTES:
+    if len(sys.argv) < 2 or sys.argv[1] not in MAX_MINUTES or (sys.argv[1] == "test" and sys.argv[2:]):
         sys.exit(__doc__)
     job = sys.argv[1]
+    options = ["--args", shlex.join(sys.argv[2:])] if sys.argv[2:] else []
     if live_apps():
         sys.exit("[guard] refused: a job is already running")
     # If this fails we stop here: no billing data, no job.
@@ -98,7 +101,7 @@ def main():
     start = time.monotonic()
     reason = process = None
     try:
-        process = subprocess.Popen([MODAL, "run", f"modal_app.py::{job}"], cwd=Path(__file__).parent)
+        process = subprocess.Popen([MODAL, "run", f"modal_app.py::{job}", *options], cwd=Path(__file__).parent)
         while process.poll() is None and not reason:
             try:
                 process.wait(POLL_SECONDS)

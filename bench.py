@@ -2,6 +2,7 @@
 
     pip install torch safetensors huggingface_hub
     python bench.py             Qwen3-0.6B, meant for a GPU
+    python bench.py --settings baseline graphs
     python bench.py --tiny      small random model, to check that the script runs
 """
 
@@ -76,6 +77,7 @@ def run(engine, lengths, max_tokens):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--settings", nargs="+", choices=SETTINGS, default=list(SETTINGS))
     parser.add_argument("--max-tokens", type=int, default=128)
     args = parser.parse_args()
 
@@ -99,9 +101,9 @@ def main():
     )
     for workload, lengths in workloads.items():
         baseline = None
-        for name, settings in SETTINGS.items():
+        for name in args.settings:
             num_pages = sum(-(-(n + args.max_tokens) // 64) for n in lengths) + len(lengths)
-            engine = Engine(model, num_pages=num_pages, page_size=64, **settings)
+            engine = Engine(model, num_pages=num_pages, page_size=64, **SETTINGS[name])
             # The first run compiles and records every shape this workload needs. Time the
             # second, on the same engine, because the graphs belong to it.
             start = time.perf_counter()

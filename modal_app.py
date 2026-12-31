@@ -29,6 +29,6 @@ def test():
 
 
 @app.function(timeout=15 * 60, **RESOURCES)
-def bench():
-    shell("python -u bench.py")
-    shell("pytest -q --show-capture=no -k copies_nothing test_engine.py")
+def bench(args: str = ""):
+    shell(f"python -u bench.py {args}")
+    shell("pytest -q --show-capture=no -k on_gpu test_engine.py")

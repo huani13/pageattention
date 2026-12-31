@@ -134,10 +134,8 @@ def test_layers_share_compiled_code(models):
                 engine.add_request(list(range(n)), 25)
             while engine.has_work():
                 engine.step()
-    # before and after: for 1 token and for more.
-    # attend: for 1 request with 1 token, 1 with more, and more with 1. Each for 1 page and for more.
-    count = counters["stats"]["unique_graphs"]
-    assert count <= 2 + 2 + 6
+    # before and after, each for 1 token and for more
+    assert counters["stats"]["unique_graphs"] == 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

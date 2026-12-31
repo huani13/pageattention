@@ -98,11 +98,12 @@ class DecodeGraphs:
     @torch.inference_mode()
     def decode(self, inputs):
         """What gets recorded. Everything that changes between steps comes from inputs."""
-        # Real copies: slices have gaps between their rows, and torch.compile would compile
+        # A real copy: columns have gaps between their values, and torch.compile would compile
         # again for every gap size. contiguous() is not enough, it skips single rows.
-        packed = torch.contiguous_format
-        tokens, positions, write_page, write_offset = inputs[:, :4].T.clone(memory_format=packed).unbind()
-        table = inputs[:, 4:].clone(memory_format=packed)
+        columns = inputs[:, :4].T.clone(memory_format=torch.contiguous_format)
+        tokens, positions, write_page, write_offset = columns.unbind()
+        # Without the gaps too: gathering pages was about 15% slower when the table had them.
+        table = inputs[:, 4:].contiguous()
         B, P = table.shape
         slots = torch.arange(P * self.cache.page_size, device=self.device)
         mask = slots <= positions.view(B, 1, 1, 1)  # the same rule as Engine.build_group
