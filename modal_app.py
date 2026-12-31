@@ -1,4 +1,4 @@
-"""The Modal jobs: GPU tests and benchmark. Start them with modal_run.py, which caps the cost."""
+"""The Modal jobs: GPU tests, benchmark and text generation. Start them with modal_run.py, which caps the cost."""
 
 import subprocess
 
@@ -17,7 +17,7 @@ image = (
     modal.Image.debian_slim(python_version="3.12")
     # The versions that vLLM 0.36.0 pins, to compare with it later.
     .pip_install("torch==2.14.0", f"flashinfer-python=={FLASHINFER}")
-    .pip_install("numpy", "safetensors", "huggingface_hub", "transformers<5.28", "pytest")
+    .pip_install("numpy", "safetensors", "huggingface_hub", "tokenizers", "transformers<5.28", "pytest")
     .run_commands(f"pip install --no-deps {KERNELS}")
     .add_local_dir(".", "/root/repo", ignore=[".git", "**/__pycache__"])
 )
@@ -44,3 +44,8 @@ def test():
 def bench(args: str = ""):
     shell(f"python -u bench.py {args}")
     shell("pytest -q --show-capture=no -k on_gpu test_engine.py")
+
+
+@app.function(timeout=5 * 60, **RESOURCES)
+def text(args: str = ""):
+    shell(f"python -u run.py {args}")

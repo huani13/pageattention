@@ -2,8 +2,10 @@
 
     pip install torch safetensors tokenizers huggingface_hub
     python run.py
+    python run.py --attention gather flashinfer    one after the other, to compare the texts
 """
 
+import argparse
 import json
 import time
 from pathlib import Path
@@ -12,18 +14,18 @@ import torch
 from huggingface_hub import snapshot_download
 from tokenizers import Tokenizer
 
+from attention import ALGORITHMS
 from engine import Engine
 from model import Qwen3
-
-PROMPTS = [
-    "What is the capital of Indonesia?",
-    "Explain a KV cache in two sentences.",
-    "Write a Python function that reverses a string.",
-    "Why is the sky blue?",
-]
+from prompts import PROMPTS, chat
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--attention", nargs="+", choices=ALGORITHMS, default=["gather"])
+    parser.add_argument("--max-tokens", type=int, default=128)
+    args = parser.parse_args()
+
     path = Path(
         snapshot_download("Qwen/Qwen3-0.6B", allow_patterns=["*.json", "*.safetensors"])
     )
@@ -35,15 +37,19 @@ def main():
     if isinstance(stop_ids, int):
         stop_ids = [stop_ids]
 
-    engine = Engine(model, stop_ids=stop_ids)
+    for attention in args.attention:
+        # Everything on, except that compiling on a CPU needs a C++ compiler.
+        engine = Engine(
+            model, num_pages=256, stop_ids=stop_ids, attention=attention,
+            graphs=True, overlap=True, compiled=device == "cuda",
+        )  # fmt: skip
+        generate(engine, tokenizer, args.max_tokens, f"{attention}, {device}")
+
+
+def generate(engine, tokenizer, max_tokens, title):
     outputs = {}
     for prompt in PROMPTS:
-        # Qwen's chat format, with an empty think block to skip the reasoning part.
-        text = (
-            f"<|im_start|>user\n{prompt}<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        )
-        outputs[engine.add_request(tokenizer.encode(text).ids, max_tokens=128)] = []
+        outputs[engine.add_request(tokenizer.encode(chat(prompt)).ids, max_tokens)] = []
 
     start = time.perf_counter()
     while engine.has_work():
@@ -51,10 +57,11 @@ def main():
             outputs[req_id].append(token)
     elapsed = time.perf_counter() - start
 
+    print(f"\n======== {title} ========")
     for prompt, tokens in zip(PROMPTS, outputs.values()):
         print(f"\n> {prompt}\n{tokenizer.decode(tokens)}")
     total = sum(map(len, outputs.values()))
-    print(f"\n{total} tokens in {elapsed:.2f}s ({total / elapsed:.0f} tok/s on {device})")
+    print(f"\n{total} tokens in {elapsed:.2f}s ({total / elapsed:.0f} tok/s)")
 
 
 if __name__ == "__main__":

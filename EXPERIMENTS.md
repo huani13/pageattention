@@ -9,6 +9,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 2 | 2026-12-31 | Does a compiled K/V write copy the whole cache? | Not ours. It does if K and V share a tensor, or if one function writes to several layers. |
 | 3 | 2026-12-31 | What do CUDA graphs, overlap scheduling and `torch.compile` each give with gather? | One request: graphs make decode 2.2x to 3.2x faster, overlap adds little. 16 or 64 requests: no real gain, and `compiled` makes decode 2.6x to 2.9x slower. |
 | 4 | 2026-12-31 | Was the compiled attention the slow part? | Yes. Without it, compile helps everywhere. All three together: 2.7x to 4.1x faster with one request, 2 to 5% with 16 or 64. |
+| 5 | 2026-12-31 | With graphs, overlap and compile on, what does FlashInfer give over gather? | Faster decode in every case: 1.2x and 1.8x with one request, 5.1x with 16 and 5.8x with 64. |
 
 ---
 
@@ -355,6 +356,72 @@ Run the same benchmark with in place, flex and varlen, which don't copy pages.
 
 ```bash
 python modal_run.py bench --settings baseline graphs "graphs + compiled" everything   # $0.12
+```
+
+---
+
+## 5. FlashInfer instead of gather (2026-12-31)
+
+### Question
+
+Experiment 4 ended with large batches limited by gather itself. How much is won by a kernel
+that reads the pages in place, with everything else the same?
+
+### What we changed
+
+- The attention is now swappable: `Engine(attention="gather")` or `"flashinfer"`. Each is one
+  class in `attention.py`.
+- FlashInfer takes all requests in one call. Its plan (which GPU thread block does which part)
+  is made on the CPU before every step, outside the CUDA graph.
+- Its graphs depend only on the batch size. Those of gather also depend on the longest request.
+
+### Setup
+
+- NVIDIA A10, Qwen3-0.6B in bfloat16, page size 64, 128 new tokens per request, token budget 512.
+- CUDA graphs, overlap scheduling and `torch.compile` on for both.
+- torch 2.14.0 and FlashInfer 0.7.6.post1, the versions that vLLM 0.36.0 pins. Experiments 3
+  and 4 used torch 2.16.0.
+
+### Results
+
+| Workload | Decode p50, gather | Decode p50, FlashInfer | Speedup | First tokens, gather | First tokens, FlashInfer |
+|---|---|---|---|---|---|
+| 1 x 128 | 4.60 ms | 3.92 ms | 1.2x | 20.9 ms | 15.9 ms |
+| 1 x 1024 | 7.29 ms | 4.13 ms | 1.8x | 54.1 ms | 32.8 ms |
+| 16 x 1024 | 42.47 ms | 8.39 ms | 5.1x | 1161 ms | 543 ms |
+| 64 x 512 | 83.20 ms | 14.33 ms | 5.8x | 3783 ms | 1250 ms |
+
+"First tokens" is the time until every request has its first token.
+
+Launching a step takes 0.47 to 0.79 ms with FlashInfer and 0.28 to 0.74 ms with gather. The
+difference is up to 0.2 ms. All 18 GPU tests passed. They compare FlashInfer's output with a
+slow reference, also when a CUDA graph is replayed, and check that preparing a step doesn't
+wait for the GPU.
+
+### What we learned
+
+- **Copying pages was the limit.** The gain grows with the number of cached tokens per step.
+- **Long prompts cost little now:** going from 128 to 1024 tokens adds 5% per step with
+  FlashInfer, and 58% with gather.
+
+### Limits
+
+- One run per case, on one GPU.
+- Gather is 9 to 12% slower with 16 and 64 requests than in experiment 4. That could be the older
+  torch or the rewritten attention code. We haven't separated the two.
+- The two don't generate the same tokens: 4 to 77% are equal. The prompts are random tokens, and
+  after one different token the rest differs too. bfloat16 rounding looks like the cause. With
+  four normal prompts, both write normal text, equal in two cases. In the other two, one of them
+  leaves the float32 text (from a CPU, 80 tokens) and the other doesn't: gather once, FlashInfer once.
+
+### Next
+
+Compare both with vLLM.
+
+### Reproduce
+
+```bash
+python modal_run.py bench --settings everything "flashinfer everything"   # $0.05
 ```
 
 ---

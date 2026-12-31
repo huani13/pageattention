@@ -203,7 +203,7 @@ def test_attention_on_gpu(name):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize("name", ALGORITHMS)
 @torch.inference_mode()
-def test_load_does_not_wait_for_the_gpu(name):
+def test_load_does_not_wait_on_gpu(name):
     """Waiting would undo the overlap, silently."""
     cfg = Config(199, 48, 96, 1, 4, 2, 64, 1e-6, 1e6, 512, True)
     algorithm = ALGORITHMS[name](cfg, PagedKVCache(cfg, 100, 16, "cuda", torch.bfloat16))
