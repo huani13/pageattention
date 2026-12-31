@@ -26,7 +26,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-LIMIT = 14.50  # dollars per month, below the $15 usage limit set on Modal itself
+LIMIT = 4.00  # dollars per month, well below the usage limit set on Modal itself
 APP = "pageattention"
 # Dollars per hour at full use: A10, 4 CPU cores, 16 GiB. From `modal billing rates`.
 RATE = 0.99 + 4 * 0.0473 + 16 * 0.008

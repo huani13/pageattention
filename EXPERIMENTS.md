@@ -17,6 +17,7 @@ Newest experiment last. To add one, copy the template at the end.
 | 10 | 2026-12-31 | How much do the numbers move between runs? | About 1% for throughput and decode steps. The 3% throughput gap to vLLM in experiment 6 is real. |
 | 11 | 2026-12-31 | Do larger limits help? | More running requests do: 256 instead of 64, with a larger KV cache, gives 18% more throughput with 200 requests. A larger token budget alone doesn't help there, but halves the slowest first tokens in a batch of 64. |
 | 12 | 2026-12-31 | Do the results hold for real conversations? | Mostly. Against vLLM with the same kernel and limits, our throughput is 9% lower instead of 3%. Those prompts are short and the answers long. |
+| 13 | 2026-12-31 | Does the gap to vLLM shrink with a larger model? | Yes. With Qwen3-4B, throughput with 200 requests is within 0.5% of vLLM with the same kernel and limits, and decode steps take 0 to 4% longer. |
 
 ---
 
@@ -866,6 +867,67 @@ Median of 3, with the lowest and highest for tokens/s:
 
 ```bash
 python modal_run.py compare --tests sharegpt --repeats 3 --engines flashinfer vllm vllm-flashinfer vllm-default   # $0.21
+```
+
+---
+
+## 13. A larger model (2026-12-31)
+
+### Question
+
+Qwen3-0.6B is so small that everything around the attention counts. Does our gap to vLLM shrink
+when there is more GPU work per step?
+
+### Setup
+
+As in experiment 10, with Qwen3-4B and 2 runs per case in one process. Our usual limits.
+
+### Results
+
+Median of 2 runs, decode step p50 in ms:
+
+| Engine | 1 x 128 | 1 x 1024 | 16 x 1024 | 64 x 512 |
+|---|---|---|---|---|
+| gather | 20.51 | 25.29 | 107.32 | 205.10 |
+| flashinfer | 19.52 | 19.74 | 25.97 | 35.18 |
+| vllm | 19.07 | 19.35 | 24.99 | 35.79 |
+| vllm-flashinfer | 18.97 | 19.23 | 24.92 | 35.12 |
+| vllm-default | 19.13 | 19.39 | 25.08 | 35.84 |
+
+200 requests at once, and peak GPU memory:
+
+| Engine | Tokens/s | First token p50 | Time per token p50 | Peak memory |
+|---|---|---|---|---|
+| gather | 153 | 58.0 s | 388.6 ms | 22.5 GiB |
+| flashinfer | 824 | 13.5 s | 63.2 ms | 17.8 GiB |
+| vllm | 652 | 17.1 s | 85.0 ms | 17.7 GiB |
+| vllm-flashinfer | 828 | 13.5 s | 63.1 ms | 18.2 GiB |
+| vllm-default | 829 | 8.5 s | 109.6 ms | 21.6 GiB |
+
+First token of a 128-token prompt: flashinfer 27.2 ms, vllm-flashinfer 29.5 ms.
+
+### What we learned
+
+- **The gap nearly disappears.** Throughput with 200 requests is 0.5% lower than vLLM's with the same
+  kernel and limits (3% with the 0.6B model), and the two ranges touch. Decode steps take 0 to
+  4% longer (5 to 10% before).
+- **The first token of a short prompt is no longer slower.** The GPU now takes longer over a prefill
+  than Python needs to launch it.
+- **vLLM's defaults don't help here:** the same throughput as at our limits. The model leaves less
+  memory for the KV cache, so fewer requests fit at once.
+- **FlashInfer against FlashAttention matters more:** 27% more throughput inside vLLM (22% before),
+  and our engine is 26% ahead of vLLM with FlashAttention.
+- **Gather nearly ran out of memory:** 22.5 GiB, on a GPU where vLLM sees 22.1 GiB as usable.
+
+### Limits
+
+- Only 2 runs per case.
+- We didn't try larger limits with this model.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --model Qwen/Qwen3-4B --repeats 2   # $0.64
 ```
 
 ---
