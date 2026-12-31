@@ -15,6 +15,8 @@ Newest experiment last. To add one, copy the template at the end.
 | 8 | 2026-12-31 | Where does our gap to vLLM come from? | Decode: the GPU never waits, but we run more matrix multiplications, because vLLM merges the Q, K and V projections, and the two of the MLP. First token: our GPU waits for the CPU to launch kernels. |
 | 9 | 2026-12-31 | Why did gather get slower after experiment 4? | torch 2.14 instead of 2.16: 10 to 15% with 16 or 64 requests. The rewritten attention code costs about 1% or less. |
 | 10 | 2026-12-31 | How much do the numbers move between runs? | About 1% for throughput and decode steps. The 3% throughput gap to vLLM in experiment 6 is real. |
+| 11 | 2026-12-31 | Do larger limits help? | More running requests do: 256 instead of 64, with a larger KV cache, gives 18% more throughput with 200 requests. A larger token budget alone doesn't help there, but halves the slowest first tokens in a batch of 64. |
+| 12 | 2026-12-31 | Do the results hold for real conversations? | Mostly. Against vLLM with the same kernel and limits, our throughput is 9% lower instead of 3%. Those prompts are short and the answers long. |
 
 ---
 
@@ -753,6 +755,117 @@ First token of a 128-token prompt: flashinfer 16.0 ms (15.4-17.4), vllm-flashinf
 
 ```bash
 python modal_run.py compare --engines flashinfer vllm vllm-flashinfer vllm-default --rounds 3 --repeats 3   # $0.44
+```
+
+---
+
+## 11. Larger limits (2026-12-31)
+
+### Question
+
+vLLM's defaults gave more throughput than our limits: 64 running requests and 512 tokens per step.
+Which of those limits costs us, and does our engine gain as much from raising them?
+
+### Setup
+
+As in experiment 10, but 3 runs per case in one process. Our engine and vLLM with FlashInfer both
+get token budgets of 512 to 8192, with 64 running requests and 65,536 tokens of KV cache. In the last
+case, both also get 256 running requests and 150,016 tokens of KV cache.
+
+### Results
+
+Tokens/s, median of 3:
+
+| Budget | Running | 200 requests, ours | 200 requests, vLLM | 64 x 512, ours | 64 x 512, vLLM |
+|---|---|---|---|---|---|
+| 512 | 64 | 2909 | 3001 | 3018 | 3168 |
+| 1024 | 64 | 2915 | 3116 | 3218 | 3516 |
+| 2048 | 64 | 2908 | 3114 | 3287 | 3575 |
+| 4096 | 64 | 2898 | 3103 | 3267 | 3556 |
+| 8192 | 64 | 2903 | 3129 | 3295 | 3662 |
+| 8192 | 256 | 3430 | 3652 | 3302 | 3661 |
+
+First token in ms, ours, p50 / p99:
+
+| Budget | Running | 200 requests | 64 x 512 |
+|---|---|---|---|
+| 512 | 64 | 3466 / 7811 | 560 / 1228 |
+| 2048 | 64 | 3192 / 7779 | 380 / 731 |
+| 8192 | 64 | 3264 / 7792 | 487 / 670 |
+| 8192 | 256 | 1403 / 2538 | 484 / 666 |
+
+Peak GPU memory of our engine: 9.4 to 9.6 GiB with 64 running requests, 18.9 with 256.
+
+### What we learned
+
+- **The number of running requests is what limits us with many requests.** Raising it, together
+  with the budget and the KV cache, gives 18% more tokens/s, and first tokens in less than half the
+  time. The price: each request gets its tokens half as fast (36.5 instead of 18.7 ms).
+- **With those limits our engine is as fast as vLLM's defaults** (3430 and 3427 tokens/s, experiment
+  10). vLLM with FlashInfer and the same limits is still ahead: our throughput is 6% lower.
+- **A larger budget alone changes nothing with 200 requests** (within 0.4%), because they mostly wait
+  for a free place. It does help a batch that starts together: 7 to 9% more tokens/s and
+  first tokens up to 1.8x sooner with 64 x 512.
+- **vLLM gains more from a larger budget than we do** (4% with 200 requests, 16% with 64 x 512).
+  So the gap grows from 3% to about 7% and from 5% to 10%. We haven't looked into why.
+- 2048 is a good budget: nearly all of the gain, and the best p50 of the first token.
+
+### Limits
+
+- 256 running requests was only tried with the large budget and cache, not on its own.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --repeats 3 --engines flashinfer:budget=2048 flashinfer:budget=8192,running=256,kv=150016
+```
+
+The full run had 12 engines and cost $0.45.
+
+---
+
+## 12. Real conversations (2026-12-31)
+
+### Question
+
+So far all prompts were random tokens of evenly spread lengths. Does the comparison hold for text
+that people really wrote?
+
+### Setup
+
+- ShareGPT: the first question of a conversation, in Qwen's chat format, and an output as long as
+  the original answer. Filtered as in vLLM's own benchmark. Median prompt 38 tokens, median output 248.
+- 300 conversations at once, 3 runs with different conversations, the same ones for every engine.
+- The outputs have a fixed length, so stop tokens are ignored.
+
+### Results
+
+Median of 3, with the lowest and highest for tokens/s:
+
+| Engine | Tokens/s | First token p50 | Time per token p50 |
+|---|---|---|---|
+| flashinfer | 4656 (4646-4704) | 4.7 s | 11.3 ms |
+| vllm | 4577 (4551-4586) | 4.8 s | 11.7 ms |
+| vllm-flashinfer | 5139 (5131-5163) | 4.2 s | 10.2 ms |
+| vllm-default | 6190 (5800-6214) | 0.5 s | 22.4 ms |
+
+### What we learned
+
+- **The order of the engines stays the same.** With the same kernel and limits, our throughput is 9% lower
+  than vLLM's, and still 2% higher than vLLM's with FlashAttention.
+- **The gap is larger than with random prompts (3%).** Prompts are short here, so attention takes
+  less of each step. The extra matrix multiplications from experiment 8 then count for more. That fits, but we
+  haven't profiled this case.
+- **vLLM's defaults gain a lot here, 20%,** because 256 short requests fit at once.
+
+### Limits
+
+- Only our usual limits for our own engine, not the larger ones from experiment 11.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --tests sharegpt --repeats 3 --engines flashinfer vllm vllm-flashinfer vllm-default   # $0.21
 ```
 
 ---
