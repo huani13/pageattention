@@ -4,8 +4,13 @@
     python compare.py --engines gather vllm --tests fixed
     python compare.py --tests arrivals --rates 2 8     requests per second
     python compare.py --tests sharegpt                 real conversations instead of random tokens
-    python compare.py --engines flashinfer:budget=2048,running=128,kv=131072
+    python compare.py --tests prefix long-prefill long-decode
+    python compare.py --engines flashinfer:cache=0,prefill_graphs=0 previous
+                                                       without two features, and the code in old/
+    python compare.py --engines flashinfer:budget=1024,running=128,kv=131072
                                                        other limits than the usual ones
+    python compare.py --limits budget=512,running=64,kv=65536,cache=0
+                                                       for all engines: those of experiments 6 to 13
     python compare.py --rounds 3 --repeats 3           how much do the numbers move?
     python compare.py --tests text                     do all engines write normal text?
     python compare.py --tiny --engines gather          small random model, to check that the script runs
@@ -26,29 +31,37 @@ import sys
 import tempfile
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 PAGE_SIZE = 64
 # budget: tokens per step. running: requests at once. kv: tokens in the KV cache.
-LIMITS = dict(budget=512, running=64, kv=65536)
+# cache: prefix caching. prefill_graphs: only in our engine.
+LIMITS = dict(budget=2048, running=256, kv=150016, cache=1, prefill_graphs=1)
+
+
+def parse_limits(text):
+    limits = {k: int(v) for k, v in (c.split("=") for c in text.split(",") if c)}
+    assert limits.keys() <= LIMITS.keys(), text
+    return limits
 
 
 def make_engine(spec, args):
     """spec: a name from ENGINES, optionally with other limits: name:budget=2048,running=128"""
     name, _, changes = spec.partition(":")
-    limits = LIMITS | {k: int(v) for k, v in (c.split("=") for c in changes.split(",") if c)}
-    assert limits.keys() == LIMITS.keys(), spec
+    limits = LIMITS | parse_limits(args.limits) | parse_limits(changes)
     return ENGINES[name](args, limits)
 
 
-# The same limits as ours. Our engine has no prefix caching.
+# The same limits as ours.
 def matched(limits):
     return dict(
         block_size=PAGE_SIZE,
         num_gpu_blocks_override=limits["kv"] // PAGE_SIZE + 1,  # vLLM keeps one for itself
         max_num_batched_tokens=limits["budget"],
         max_num_seqs=limits["running"],
-        enable_prefix_caching=False,
+        enable_prefix_caching=bool(limits["cache"]),
     )
 
 
@@ -56,12 +69,16 @@ def matched(limits):
 ENGINES = {
     "gather": lambda args, limits: Ours("gather", args, limits),
     "flashinfer": lambda args, limits: Ours("flashinfer", args, limits),
+    # Before the merged projections, prefill graphs and prefix caching. First:
+    # mkdir old && git archive 41afbbf | tar -x -C old
+    "previous": lambda args, limits: Ours("flashinfer", args, limits, folder="old"),
     "vllm": lambda args, limits: VLLM(args, in_process=True, **matched(limits)),
     "vllm-flashinfer": lambda args, limits: VLLM(
         args, in_process=True, attention_backend="FLASHINFER", **matched(limits)
     ),
     "vllm-default": lambda args, limits: VLLM(args, in_process=False),
 }
+TESTS = ["text", "fixed", "all-at-once", "sharegpt", "arrivals", "prefix", "long-prefill", "long-decode"]
 FIXED = {
     "1 x 128": [128],
     "1 x 1024": [1024],
@@ -77,8 +94,17 @@ def model_path(name):
 
 
 class Ours:
-    def __init__(self, attention, args, limits):
+    def __init__(self, attention, args, limits, folder=None):
         import torch
+
+        if folder:
+            sys.path.insert(0, str(Path(__file__).with_name(folder)))
+            features = {}
+        else:
+            features = dict(
+                prefix_caching=bool(limits["cache"]),
+                prefill_graphs=bool(limits["prefill_graphs"]) and attention == "flashinfer",
+            )
 
         from engine import Engine
         from model import Config, Qwen3
@@ -99,6 +125,7 @@ class Ours:
             graphs=True,
             overlap=True,
             compiled=on_gpu,
+            **features,
         )
 
     def add(self, prompt, max_tokens):
@@ -113,7 +140,11 @@ class Ours:
 
     def stats(self):
         """Running totals. A graph recorded, or a preemption, while timing shows up as a slow step."""
-        return {"graphs": len(self.engine.graphs.graphs), "preemptions": self.engine.num_preemptions}
+        return {
+            "graphs": len(self.engine.graphs.graphs),
+            "preemptions": self.engine.num_preemptions,
+            "cached tokens": getattr(self.engine, "num_cached_tokens", 0),
+        }
 
 
 class VLLM:
@@ -134,6 +165,7 @@ class VLLM:
             flush=True,
         )
         self.next_id = 0
+        self.num_cached_tokens = 0
 
     def add(self, prompt, max_tokens):
         from vllm import SamplingParams
@@ -154,28 +186,45 @@ class VLLM:
         return self.engine.has_unfinished_requests()
 
     def step(self):
-        return [(int(out.request_id), list(out.outputs[0].token_ids)) for out in self.engine.step()]
+        outputs = self.engine.step()
+        self.num_cached_tokens += sum(out.num_cached_tokens or 0 for out in outputs if out.finished)
+        return [(int(out.request_id), list(out.outputs[0].token_ids)) for out in outputs]
 
     def stats(self):
-        return {}
+        return {"cached tokens": self.num_cached_tokens}
 
 
 # ----------------------------------------------------------------------- tests
 
 
-def run(engine, jobs):
-    """jobs: [(arrival time, prompt, output length), ...], by arrival time.
+@dataclass
+class Workload:
+    jobs: list  # [(arrival time, prompt, output length), ...], by arrival time
+    # Called with the number of a finished job, its prompt and its output. Returns the prompt
+    # and output length of a job that starts right then, or None.
+    follow_up: Callable | None = None
 
-    Returns one [(time, token), ...] per job. Times are in seconds from the start.
+
+def run(engine, workload):
+    """Returns the jobs that ran, and one [(time, token), ...] for each of them.
+
+    Times are in seconds from the start.
     """
-    pending = deque(jobs)
-    outputs = {}
+    pending = deque(workload.jobs)
+    jobs, outputs = [], {}
+    number = {}  # request id -> place in jobs
+
+    def add(at, prompt, max_tokens):
+        req_id = engine.add(prompt, max_tokens)
+        number[req_id] = len(jobs)
+        jobs.append((at, prompt, max_tokens))
+        outputs[req_id] = []
+
     start = time.perf_counter()
     while pending or engine.busy():
         now = time.perf_counter() - start
         while pending and pending[0][0] <= now:
-            _, prompt, max_tokens = pending.popleft()
-            outputs[engine.add(prompt, max_tokens)] = []
+            add(*pending.popleft())
         if not engine.busy():
             time.sleep(max(0, pending[0][0] - now))
             continue
@@ -183,9 +232,14 @@ def run(engine, jobs):
         now = time.perf_counter() - start
         for req_id, tokens in events:
             outputs[req_id] += [(now, token) for token in tokens]
+            _, prompt, max_tokens = jobs[number[req_id]]
+            if workload.follow_up and len(outputs[req_id]) == max_tokens:
+                answer = [token for _, token in outputs[req_id]]
+                if follow_up := workload.follow_up(number[req_id], prompt, answer):
+                    add(now, *follow_up)
     for (_, _, max_tokens), output in zip(jobs, outputs.values(), strict=True):
         assert len(output) == max_tokens
-    return list(outputs.values())
+    return jobs, list(outputs.values())
 
 
 def percentile(values, p):
@@ -202,20 +256,28 @@ def summarize(jobs, outputs):
     begin, stop = max(out[0][0] for out in outputs), min(out[-1][0] for out in outputs)
     times = sorted({at for out in outputs for at, _ in out if begin <= at <= stop})
     steps = [b - a for a, b in zip(times, times[1:])]
+    tenth = max(len(steps) // 10, 1)
+    # Between two tokens of a request. A long prefill of another one shows up here.
+    gaps = [b - a for out in outputs for (a, _), (b, _) in zip(out, out[1:])]
     return {
         "tokens/s": sum(map(len, outputs)) / end,
+        "prompt tokens/s": sum(len(prompt) for _, prompt, _ in jobs) / max(out[0][0] for out in outputs),
         "first p50": percentile(first, 50) * 1e3,
         "first p99": percentile(first, 99) * 1e3,
         "per token p50": percentile(per_token, 50) * 1e3,
         "per token p99": percentile(per_token, 99) * 1e3,
         "step p50": percentile(steps, 50) * 1e3 if steps else None,
         "step p99": percentile(steps, 99) * 1e3 if steps else None,
+        "steps, first 10%": statistics.median(steps[:tenth]) * 1e3 if steps else None,
+        "steps, last 10%": statistics.median(steps[-tenth:]) * 1e3 if steps else None,
+        "gap p99": percentile(gaps, 99) * 1e3,
+        "gap max": max(gaps) * 1e3,
         "start": [out[0][1] for out in outputs],
     }
 
 
 def make_tests(args, seed):
-    """{test name: jobs}. The seed changes the prompts, but not their lengths or arrival times.
+    """{test name: Workload}. The seed changes the prompts, but not their lengths or arrival times.
 
     If two runs had the same prompts, vLLM's prefix cache would skip the prefill.
     """
@@ -223,31 +285,67 @@ def make_tests(args, seed):
     rng, ids = random.Random(0), random.Random(seed)
     scale = 16 if args.tiny else 1
 
-    def job(at, prompt_length, output_length):
+    def tokens(n):
         # The ids leave out Qwen's special tokens at the end.
-        prompt = [ids.randrange(150000) for _ in range(prompt_length // scale)]
-        return at, prompt, output_length // scale
+        return [ids.randrange(150000) for _ in range(n // scale)]
+
+    def job(at, prompt_length, output_length):
+        return at, tokens(prompt_length), output_length // scale
 
     def mixed(at):
         return job(at, rng.randint(32, 1024), rng.randint(32, 256))
 
     if "fixed" in args.tests:
         for name, lengths in FIXED.items():
-            tests[name] = [job(0, n, 128) for n in lengths]
+            tests[name] = Workload([job(0, n, 128) for n in lengths])
     if "all-at-once" in args.tests:
-        tests["all at once"] = [mixed(0) for _ in range(200 // scale)]
+        tests["all at once"] = Workload([mixed(0) for _ in range(200 // scale)])
+    if "prefix" in args.tests:
+        # A long system prompt that all requests start with.
+        system = tokens(2048)
+        lengths = [(rng.randint(32, 256), rng.randint(32, 128)) for _ in range(200 // scale)]
+        tests["shared prompt"] = Workload([(0, system + tokens(n), m // scale) for n, m in lengths])
+        tests["chats"] = chats(rng, tokens, scale)
+    if "long-prefill" in args.tests:
+        for n in (4096, 8192, 16384, 32768):
+            tests[f"1 x {n}"] = Workload([job(0, n, 32)])
+        tests["8 x 8192"] = Workload([job(0, 8192, 32) for _ in range(8)])
+        # What do requests that are decoding notice of a long prompt? See the gaps.
+        decoding = [job(0, 128, 512) for _ in range(16)]
+        tests["1 x 32768 while 16 decode"] = Workload([*decoding, job(0.5, 32768, 32)])
+    if "long-decode" in args.tests:
+        for count, n in ((1, 8192), (16, 4096), (64, 2048)):
+            tests[f"{count} x 128, {n} out"] = Workload([job(0, 128, n) for _ in range(count)])
     if "sharegpt" in args.tests:
         # Here the seed picks other conversations, so the lengths do change.
-        chats = json.loads(Path(args.sharegpt).read_text())
-        random.Random(seed).shuffle(chats)
-        tests["sharegpt"] = [(0, prompt, n) for prompt, n in chats[:300]]
+        real = json.loads(Path(args.sharegpt).read_text())
+        random.Random(seed).shuffle(real)
+        tests["sharegpt"] = Workload([(0, prompt, n) for prompt, n in real[:300]])
     if "arrivals" in args.tests:
         for rate in args.rates:
             jobs, at = [], 0
             while (at := at + rng.expovariate(rate)) < args.seconds:
                 jobs.append(mixed(at))
-            tests[f"{rate:g} per second"] = jobs
+            tests[f"{rate:g} per second"] = Workload(jobs)
     return tests
+
+
+def chats(rng, tokens, scale, count=32, turns=5):
+    """Every message after the first contains the whole chat so far, with the engine's answers."""
+    system = tokens(512)
+    # Drawn in advance, because chats don't take turns in the same order in every engine.
+    messages = [[(tokens(rng.randint(32, 256)), rng.randint(64, 256) // scale) for _ in range(turns)] for _ in range(count)]
+    place = [(chat, 0) for chat in range(count)]  # job number -> (chat, turn)
+
+    def follow_up(number, prompt, answer):
+        chat, turn = place[number]
+        if turn + 1 == turns:
+            return None
+        place.append((chat, turn + 1))
+        message, max_tokens = messages[chat][turn + 1]
+        return prompt + answer + message, max_tokens
+
+    return Workload([(0, system + messages[chat][0][0], messages[chat][0][1]) for chat in range(count)], follow_up)
 
 
 def prepare_sharegpt(args, path):
@@ -321,21 +419,23 @@ def worker(args):
     with open(args.results, "a") as file:
         warm = False
         first = 1000 * args.round  # no seed is used twice in a round, or in two rounds
-        for test, jobs in make_tests(args, first).items():
+        for test, workload in make_tests(args, first).items():
+            if test in args.skip:
+                continue
             # Our engine compiles and records graphs when it first needs them.
             if "per second" not in test:
-                run(engine, jobs)
+                run(engine, workload)
             elif not warm:
                 run(engine, make_tests(argparse.Namespace(**vars(args) | {"tests": ["all-at-once"]}), first)["all at once"])
                 # Requests that finish one after the other, to go through all batch sizes.
-                run(engine, [(0, [i] * 32, 40 + 3 * i) for i in range(LIMITS["running"])])
+                run(engine, Workload([(0, [i] * 32, 40 + 3 * i) for i in range(LIMITS["running"])]))
                 warm = True
             for repeat in range(1, args.repeats + 1):
-                jobs = make_tests(args, first + repeat)[test]
+                workload = make_tests(args, first + repeat)[test]
                 gc.collect()
                 gc.freeze()  # vLLM does this too. Pauses would show up in the p99
                 before = engine.stats()
-                outputs = run(engine, jobs)
+                jobs, outputs = run(engine, workload)
                 result = summarize(jobs, outputs) | {k: v - before[k] for k, v in engine.stats().items()}
                 print(json.dumps({"engine": args.worker, "test": test, **result}), file=file, flush=True)
             print(f"{args.worker}: {test} done", flush=True)
@@ -343,8 +443,10 @@ def worker(args):
 
 def report(results):
     columns = ["tokens/s", "first p50", "first p99", "per token p50", "per token p99", "step p50", "step p99"]
-    columns += ["graphs", "preemptions", "same start"]
+    columns += ["steps, first 10%", "steps, last 10%", "gap p99", "gap max", "prompt tokens/s"]
+    columns += ["cached tokens", "graphs", "preemptions", "same start"]
     print("\nTimes in ms. graphs and preemptions: how many happened while timing, ours only.")
+    print("gap: time between two tokens of a request.")
     print("same start: requests whose first token is the same as in the first engine listed.")
     print("With several runs: the median, and below it the lowest and highest.")
     for test in dict.fromkeys(r["test"] for r in results):
@@ -353,7 +455,7 @@ def report(results):
             if r["test"] == test:
                 rows.setdefault(r["engine"], []).append(r)
         width = max(map(len, rows)) + 2
-        print(f"\n{test}\n{'':<{width}}" + "".join(f"{c:>16}" for c in columns))
+        print(f"\n{test}\n{'':<{width}}" + "".join(f"{c:>18}" for c in columns))
         for name, runs in rows.items():
             for r, expected in zip(runs, next(iter(rows.values()))):
                 same = [a == b for a, b in zip(r["start"], expected["start"])]
@@ -363,9 +465,9 @@ def report(results):
                 values = sorted(r[c] for r in runs if r.get(c) is not None)
                 cells.append(f"{statistics.median(values):.2f}" if values else "-")
                 ranges.append(f"{values[0]:.2f}-{values[-1]:.2f}" if values else "")
-            print(f"{name:<{width}}" + "".join(f"{x:>16}" for x in cells))
+            print(f"{name:<{width}}" + "".join(f"{x:>18}" for x in cells))
             if len(runs) > 1:
-                print(f"{f'  {len(runs)} runs':<{width}}" + "".join(f"{x:>16}" for x in ranges))
+                print(f"{f'  {len(runs)} runs':<{width}}" + "".join(f"{x:>18}" for x in ranges))
 
 
 def run_and_watch_memory(command):
@@ -391,7 +493,9 @@ def run_and_watch_memory(command):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engines", nargs="+", default=list(ENGINES))
-    parser.add_argument("--tests", nargs="+", choices=["text", "fixed", "all-at-once", "sharegpt", "arrivals"], default=["fixed", "all-at-once"])
+    parser.add_argument("--tests", nargs="+", choices=TESTS, default=["fixed", "all-at-once"])
+    parser.add_argument("--limits", default="", help="for all engines, such as budget=512,cache=0")
+    parser.add_argument("--skip", nargs="+", default=[], help="workloads by name, such as those that don't fit in the cache")
     parser.add_argument("--rates", nargs="+", type=float, default=[2, 8, 16])
     parser.add_argument("--seconds", type=float, default=60, help="how long requests keep arriving")
     parser.add_argument("--rounds", type=int, default=1, help="how often to start every engine")

@@ -18,6 +18,10 @@ Newest experiment last. To add one, copy the template at the end.
 | 11 | 2026-12-31 | Do larger limits help? | More running requests do: 256 instead of 64, with a larger KV cache, gives 18% more throughput with 200 requests. A larger token budget alone doesn't help there, but halves the slowest first tokens in a batch of 64. |
 | 12 | 2026-12-31 | Do the results hold for real conversations? | Mostly. Against vLLM with the same kernel and limits, our throughput is 9% lower instead of 3%. Those prompts are short and the answers long. |
 | 13 | 2026-12-31 | Does the gap to vLLM shrink with a larger model? | Yes. With Qwen3-4B, throughput with 200 requests is within 0.5% of vLLM with the same kernel and limits, and decode steps take 0 to 4% longer. |
+| 14 | 2026-12-31 | Do merged projections, larger limits and graphs for prefill close the gap to vLLM? | Mostly. Same kernel and limits: decode steps 0.3 to 3% longer than vLLM's with Qwen3-0.6B, and 1 to 3% shorter with 4B. The first token of a short prompt is faster than vLLM's. With 200 requests, throughput is still 2 to 4% lower. |
+| 15 | 2026-12-31 | What does prefix caching give? | With a shared prompt of 2048 tokens, 4.4x the throughput (0.6B) and 6.6x (4B). With chats 1.5x and 1.8x. It reuses as many tokens as vLLM does. |
+| 16 | 2026-12-31 | How do we do with prompts of up to 32,768 tokens? | The first token comes 1 to 7% later than vLLM's. A token budget of 2048 instead of vLLM's 8192 makes the pauses of other requests over 4x shorter. |
+| 17 | 2026-12-31 | And with outputs of up to 8192 tokens? | 0.3 to 2% slower than vLLM with 0.6B, 1 to 2% faster with 4B. Steps get up to 4.2x slower as the context grows, in every engine. |
 
 ---
 
@@ -928,6 +932,254 @@ First token of a 128-token prompt: flashinfer 27.2 ms, vllm-flashinfer 29.5 ms.
 
 ```bash
 python modal_run.py compare --model Qwen/Qwen3-4B --repeats 2   # $0.64
+```
+
+---
+
+## 14. Merged projections, larger limits and graphs for prefill (2026-12-31)
+
+### Question
+
+Experiments 8 and 11 said where our gap to vLLM comes from. Does it close once we fix that?
+
+### What we changed
+
+- **Merged projections** (`model.py`): Q, K and V come from one matrix, and so do the two halves of
+  the MLP. 4 matrix multiplications per layer instead of 7. They are merged when loading the weights.
+- **Larger limits** as the engine's defaults: 2048 tokens per step and 256 running requests.
+- **CUDA graphs for prefill** (`graphs.py`): a step with prefill chunks gets a graph for its number of
+  requests and of new tokens, both padded. FlashInfer takes chunks of any length in it, and requests
+  without tokens as padding. Only up to 512 tokens, and only with FlashInfer.
+- **Prefix caching**, see experiment 15.
+- Requests are now admitted only when there is budget to start them, not as soon as pages are free.
+
+### Setup
+
+- A10, bfloat16, versions as in experiment 6. "Before" is commit `41afbbf`, **with the new limits**.
+- Limits for all but vllm-default: 2048 tokens, 256 requests, 150,016 tokens of KV cache with
+  Qwen3-0.6B and 73,728 with Qwen3-4B. The larger model leaves no room for more.
+- Prefix caching on, except before. The prompts here are random, so it finds nothing.
+- Median of 3 runs with 0.6B and 2 with 4B, in one process per engine.
+
+### Results
+
+Qwen3-0.6B:
+
+| | Before | Now | Now, no prefill graphs | vllm-flashinfer | vllm-default |
+|---|---|---|---|---|---|
+| First token, 1 x 128, ms | 17.50 | 6.30 | 15.31 | 9.07 | 15.76 |
+| First token, 1 x 1024, ms | 21.74 | 21.15 | 21.22 | 20.90 | 21.65 |
+| Decode step, 1 x 128, ms | 3.99 | 3.64 | 3.70 | 3.63 | 3.70 |
+| Decode step, 1 x 1024, ms | 4.18 | 3.83 | 3.87 | 3.81 | 3.89 |
+| Decode step, 16 x 1024, ms | 8.45 | 8.26 | 8.34 | 8.02 | 8.15 |
+| Decode step, 64 x 512, ms | 14.37 | 13.28 | 13.36 | 13.04 | 13.54 |
+| 200 requests at once, tokens/s | 3442 | 3463 | 3413 | 3592 | 3415 |
+
+Qwen3-4B:
+
+| | Before | Now | Now, no prefill graphs | vllm-flashinfer | vllm-default |
+|---|---|---|---|---|---|
+| First token, 1 x 128, ms | 27.21 | 26.19 | 27.94 | 29.56 | 29.71 |
+| First token, 1 x 1024, ms | 127.80 | 122.29 | 125.35 | 126.89 | 128.82 |
+| Decode step, 1 x 128, ms | 19.15 | 18.34 | 18.47 | 18.80 | 18.94 |
+| Decode step, 1 x 1024, ms | 19.39 | 18.56 | 18.70 | 19.04 | 19.20 |
+| Decode step, 16 x 1024, ms | 25.52 | 24.41 | 24.50 | 24.63 | 24.81 |
+| Decode step, 64 x 512, ms | 34.54 | 33.87 | 34.11 | 34.75 | 35.37 |
+| 200 requests at once, tokens/s | 941 | 960 | 947 | 983 | 864 |
+
+The text of four normal prompts is the same as vLLM's, token for token.
+
+### What we learned
+
+- **Merging the projections closes most of the decode gap.** With 0.6B, a step is 2 to 9% shorter than
+  before, and 0.3 to 3% longer than vLLM's. With 4B it is 1 to 3% shorter than vLLM's.
+- **Prefill graphs make the first token of a short prompt 2.4x faster with 0.6B,** and faster than
+  vLLM's. With 4B they save 6%, because there the GPU was hardly waiting. For 1024 tokens they do
+  nothing with 0.6B, as expected: that step is above the 512 tokens.
+- **Many requests at once hardly gained anything:** 0.6% with 0.6B, 2% with 4B. The gap to vLLM with
+  the same kernel and limits is still 4% and 2%. We don't know yet what it is.
+- The larger limits aren't measured again here. "Before" gets 3442 tokens/s with them, and got 2910
+  with the old ones (experiment 10).
+
+### Limits
+
+- One process per engine, so differences of 1 to 2% may be chance. Runs in one process move by about 0.5%.
+- Merged projections have no switch, so their share is what is left of "no prefill graphs" over
+  before. The later admission is in there too.
+
+### Next
+
+- Profile a step with a large prefill in both engines. Writing K/V was 0.3 ms slower with 64 new
+  tokens (experiment 8), and prefills write up to 2048.
+
+### Reproduce
+
+```bash
+mkdir old && git archive 41afbbf | tar -x -C old   # the engine called previous
+python modal_run.py compare --repeats 3 --tests fixed all-at-once prefix long-prefill --engines flashinfer previous flashinfer:cache=0 flashinfer:prefill_graphs=0 vllm-flashinfer vllm-default   # $0.54
+# The same with --model Qwen/Qwen3-4B --limits kv=73728 --repeats 2, in two jobs of 3 engines   # $1.29
+```
+
+These commands also run experiments 15 and 16.
+
+---
+
+## 15. Prefix caching (2026-12-31)
+
+### Question
+
+How much does it save to keep the K/V of finished requests, for prompts that start the same?
+
+### What we changed
+
+`pages.py`: a full page stays in the cache until its space is needed, the one unused for the longest
+time first. A page is found by its tokens and the page before it. A request takes the pages that match
+the start of its prompt, and prefills only the rest. Pages can be shared while they are in use, and
+even in the step that computes them, because each layer writes all K/V before its attention.
+
+### Setup
+
+As in experiment 14, with two new workloads:
+
+- **Shared prompt:** 200 requests at once, all starting with the same 2048 tokens. Then 32 to 256
+  tokens of their own, and 32 to 128 output tokens.
+- **Chats:** 32 at once, 5 turns each, with a shared system prompt of 512 tokens. Every message
+  contains the whole chat so far, with the engine's own answers.
+
+### Results
+
+Tokens/s, and p50 of the first token:
+
+| Engine | Shared, 0.6B | Chats, 0.6B | Shared, 4B | Chats, 4B |
+|---|---|---|---|---|
+| Before | 791, 8576 ms | 1491, 70 ms | 197, 37531 ms | 442, 319 ms |
+| Now, no caching | 776, 8763 ms | 1530, 68 ms | 199, 37137 ms | 453, 316 ms |
+| **Now** | 3446, 534 ms | 2314, 31 ms | 1311, 2467 ms | 804, 89 ms |
+| Now, no prefill graphs | 3369, 543 ms | 2368, 29 ms | 1295, 2517 ms | 820, 83 ms |
+| vllm-flashinfer | 3487, 577 ms | 2419, 28 ms | 1343, 2375 ms | 811, 85 ms |
+| vllm-default | 2646, 568 ms | 2083, 50 ms | 1124, 2673 ms | 712, 154 ms |
+
+### What we learned
+
+- **The largest gain of all we built:** 4.4x the throughput with a shared prompt and 1.5x with chats.
+  With 4B 6.6x and 1.8x, because there a prompt costs more.
+- **We reuse exactly as many tokens as vLLM:** 407,552 and 172,416, with every engine that caches.
+- **It costs nothing when there is nothing to find.** All random workloads are as fast with it as
+  without.
+- **Against vLLM with the same kernel and limits** we are 1 to 2% behind with a shared prompt, and 4%
+  (0.6B) and 1% (4B) with chats.
+- **Prefill graphs make chats 2% slower.** Most of those steps are a few decodes and a short message,
+  and are padded to a multiple of 64 tokens. That is the likely reason, not a measured one.
+
+### Limits
+
+- Nothing had to be thrown out of the cache for a while. A cache that is too small would show how
+  good the order is in which pages are reused.
+- Chats answer at once. Real people leave time for other requests to take the pages.
+
+### Next
+
+- Smaller steps for the padding of prefill graphs, or none for steps that are mostly decodes.
+
+---
+
+## 16. Long prompts (2026-12-31)
+
+### Question
+
+All prompts so far had at most 1024 tokens. What happens up to 32,768, and what do other requests
+notice of such a prompt?
+
+### Setup
+
+As in experiment 14. One prompt of 4096 to 32,768 tokens; 8 of 8192; and one of 32,768 that arrives
+while 16 requests are decoding. A "pause" is the longest time between two tokens of any request.
+
+### Results
+
+Seconds to the first token:
+
+| Prompt | Before, 0.6B | Now, 0.6B | vllm-flashinfer | vllm-default | Before, 4B | Now, 4B | vllm-flashinfer | vllm-default |
+|---|---|---|---|---|---|---|---|---|
+| 4096 | 0.107 | 0.106 | 0.100 | 0.106 | 0.574 | 0.562 | 0.542 | 0.536 |
+| 8192 | 0.276 | 0.275 | 0.263 | 0.262 | 1.31 | 1.29 | 1.25 | 1.24 |
+| 16,384 | 0.789 | 0.784 | 0.761 | 0.833 | 3.20 | 3.15 | 3.08 | 3.32 |
+| 32,768 | 2.51 | 2.49 | 2.46 | 3.10 | 8.71 | 8.61 | 8.51 | 10.49 |
+
+Decode step after it, in ms:
+
+| Prompt | Now, 0.6B | vllm-flashinfer | vllm-default | Now, 4B | vllm-flashinfer | vllm-default |
+|---|---|---|---|---|---|---|
+| 4096 | 4.64 | 4.63 | 4.91 | 19.65 | 20.14 | 20.55 |
+| 32,768 | 11.21 | 11.16 | 11.47 | 28.08 | 28.55 | 28.92 |
+
+| | Now, 0.6B | vllm-flashinfer | vllm-default | Now, 4B | vllm-flashinfer | vllm-default |
+|---|---|---|---|---|---|---|
+| 8 x 8192, first token p50, s | 1.62 | 1.51 | 1.66 | 6.95 | 6.68 | 7.68 |
+| 32,768 while 16 decode, longest pause, s | 0.27 | 0.26 | 1.21 | 0.81 | 0.81 | 3.85 |
+
+### What we learned
+
+- **Our changes do little for long prompts** (1 to 2%): their time is attention and matrix
+  multiplications on the GPU.
+- **vLLM with the same kernel and limits is 1 to 7% faster at the first token,** and 7% (0.6B) and 4%
+  (4B) with 8 prompts of 8192. The gap is largest for the shorter ones. As with 200 requests in
+  experiment 14, it shows in steps with 2048 tokens.
+- **Prompt tokens get more expensive with length:** 38,500 per second at 4096 and 13,100 at
+  32,768 with 0.6B, as each one attends to all before it.
+- **The token budget decides how long others wait.** vLLM's 8192 gives a pause of 1.21 s and 3.85 s,
+  where 2048 gives 0.27 s and 0.81 s, in both engines. From 16,384 tokens on, its defaults are also
+  slower at the first token. FlashAttention instead of FlashInfer may be a part of that.
+
+### Limits
+
+- Only one long prompt in the test with others, and no smaller budgets.
+
+---
+
+## 17. Long outputs (2026-12-31)
+
+### Question
+
+Outputs had at most a few hundred tokens so far. How do decode steps change over thousands?
+
+### Setup
+
+As in experiment 14, with prompts of 128 tokens: 1 request with 8192 output tokens, 16 with 4096, and
+64 with 2048. Median of 2 runs with 0.6B, one run with 4B. 64 requests don't fit in the cache with 4B.
+
+### Results
+
+Tokens/s, and the median decode step in the first and in the last tenth of the run, in ms:
+
+| Model | Engine | 1 x 8192 | 16 x 4096 | 64 x 2048 |
+|---|---|---|---|---|
+| 0.6B | Before | 203, 4.05 to 5.78 | 1274, 5.75 to 19.30 | 2777, 9.52 to 36.47 |
+| 0.6B | **Now** | 217, 3.73 to 5.47 | 1304, 5.49 to 19.00 | 2923, 8.38 to 35.26 |
+| 0.6B | vllm-flashinfer | 218, 3.70 to 5.46 | 1332, 5.30 to 18.70 | 2975, 8.23 to 34.73 |
+| 0.6B | vllm-default | 209, 3.80 to 5.68 | 1318, 5.39 to 18.86 | 2899, 8.50 to 35.45 |
+| 4B | Before | 49.0, 19.33 to 21.49 | 519, 22.12 to 39.37 | |
+| 4B | **Now** | 51.0, 18.53 to 20.71 | 541, 20.93 to 38.09 | |
+| 4B | vllm-flashinfer | 49.8, 18.97 to 21.18 | 536, 21.20 to 38.34 | |
+
+### What we learned
+
+- **We gain 2 to 7% over before with 0.6B, and are 0.3 to 2% behind vLLM** with the same kernel and
+  limits.
+- **Steps get slower as the context grows, in every engine:** with 0.6B 1.5x with one request, 3.5x
+  with 16 and 4.2x with 64. Reading the cache then takes most of the step, so the projections matter less.
+- No graph was recorded and no request was preempted while timing.
+- **With 4B we gain 4%, and are 1 to 2% ahead of vLLM** with the same kernel and limits.
+
+### Limits
+
+- The outputs are what the model writes after random tokens. That doesn't change the work per step.
+
+### Reproduce
+
+```bash
+python modal_run.py compare --repeats 2 --tests long-decode --engines flashinfer previous vllm-flashinfer vllm-default   # $0.67
+python modal_run.py compare --model Qwen/Qwen3-4B --limits kv=73728 --tests long-decode --skip "64 x 128, 2048 out" --engines flashinfer previous vllm-flashinfer   # at most $0.79, with one restart by Modal
 ```
 
 ---
