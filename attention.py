@@ -5,7 +5,9 @@ only uses these methods, so adding an algorithm means writing one class and its 
 
     algorithm.plan(spans)           a loaded plan for any mix of prefill and decode
     algorithm.graph_key(spans)      what a CUDA graph depends on, besides its batch size
-    algorithm.graph_plan(B, key)    an empty plan for B decodes, to record in a graph
+    algorithm.graph_plan(B, N, key) an empty plan for B requests, to record in a graph.
+                                    N = 0: one new token each. Otherwise: up to N in total
+    algorithm.graphs_prefill        whether it can do N > 0
 
     plan.load(spans)                on the CPU, before each step: send the page lists to the GPU
     plan.start()                    on the GPU, once per step, before the first layer
@@ -19,7 +21,6 @@ and attend returns [N, q_heads * D].
 """
 
 from itertools import accumulate, chain
-from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -27,19 +28,13 @@ import torch.nn.functional as F
 from graphs import round_up, to_device
 
 
-class Span(NamedTuple):
-    """What one request does in a step: its last `new` tokens attend to all `length`."""
-
-    new: int
-    length: int  # cached tokens, the new ones included
-    pages: list[int]  # exactly the pages that hold them, in order
-
-
 # ---------------------------------------------------------------------- gather
 
 
 class Gather:
     """Pure PyTorch: copy each request's pages into one padded tensor, then call SDPA."""
+
+    graphs_prefill = False  # each mix of chunk lengths has tensors of other shapes
 
     def __init__(self, cfg, cache):
         self.page_size = cache.page_size
@@ -58,7 +53,7 @@ class Gather:
     def graph_key(self, spans):
         return round_up(max(len(s.pages) for s in spans))
 
-    def graph_plan(self, B, P):
+    def graph_plan(self, B, N, P):
         return GatherPlan([self.group(B, 1, P)])
 
     def group(self, B, T, P):
@@ -132,6 +127,8 @@ class FlashInfer:
     On a CPU, a slow version of the same computation takes its place, for the tests.
     """
 
+    graphs_prefill = True
+
     def __init__(self, cfg, cache):
         self.shape = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
         self.page_size = cache.page_size
@@ -141,8 +138,9 @@ class FlashInfer:
         self.eager = None
         if self.device.type == "cuda":
             # Scratch space for the kernels. Plans can share it, because steps never overlap
-            # on the GPU. 128 MB is what FlashInfer recommends.
-            self.workspace = torch.empty(128 << 20, dtype=torch.uint8, device=self.device)
+            # on the GPU. FlashInfer recommends 128 MB, but a graph for 256 requests and 512 new
+            # tokens reserves up to 143 MB.
+            self.workspace = torch.empty(256 << 20, dtype=torch.uint8, device=self.device)
             self.eager = self.wrapper()
 
     def wrapper(self, **options):
@@ -163,7 +161,7 @@ class FlashInfer:
     def graph_key(self, spans):
         return None  # the page lists can have any length
 
-    def graph_plan(self, B, key):
+    def graph_plan(self, B, N, key):
         if self.device.type != "cuda":
             return FlashInferPlan(self, None)
 
@@ -174,11 +172,12 @@ class FlashInfer:
             use_cuda_graph=True,
             qo_indptr_buf=buffer(B + 1),
             paged_kv_indptr_buf=buffer(B + 1),
-            paged_kv_indices_buf=buffer(self.num_pages + B),  # padding rows add a page each
+            paged_kv_indices_buf=buffer(self.num_pages * B),  # requests can share all pages
             paged_kv_last_page_len_buf=buffer(B),
+            max_total_num_rows=N or B,
         )
         # Without the hint, FlashInfer prepares for one request having all the new tokens.
-        return FlashInferPlan(self, wrapper, uniform_q_len=1)
+        return FlashInferPlan(self, wrapper, uniform_q_len=None if N else 1)
 
 
 class FlashInferPlan:
@@ -220,9 +219,12 @@ class FlashInferPlan:
 
 def slow_paged_attention(q, k_pool, v_pool, q_ends, page_ends, pages, last_page_len):
     """What FlashInfer computes, one request at a time."""
-    S, outs = k_pool.shape[1], []
+    S = k_pool.shape[1]
+    result = torch.zeros_like(q.flatten(1))  # a graph may have more rows than new tokens
     for i, last in enumerate(last_page_len.tolist()):
         queries = q[q_ends[i] : q_ends[i + 1]].transpose(0, 1)  # [q_heads, T, D]
+        if not queries.shape[1]:
+            continue
         mine = pages[page_ends[i] : page_ends[i + 1]].to(q.device)
         length = (len(mine) - 1) * S + last
         k, v = (
@@ -233,8 +235,8 @@ def slow_paged_attention(q, k_pool, v_pool, q_ends, page_ends, pages, last_page_
         slots = torch.arange(length, device=q.device)
         mask = slots <= slots[length - queries.shape[1] :, None]  # the queries come last
         out = F.scaled_dot_product_attention(queries, k, v, attn_mask=mask)
-        outs.append(out.transpose(0, 1).flatten(1))
-    return torch.cat(outs)
+        result[q_ends[i] : q_ends[i + 1]] = out.transpose(0, 1).flatten(1)
+    return result
 
 
 ALGORITHMS = {"gather": Gather, "flashinfer": FlashInfer}

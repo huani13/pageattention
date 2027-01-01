@@ -12,7 +12,7 @@ Shape letters used below:
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.fx.experimental._config
@@ -67,6 +67,25 @@ class Batch:
     last: torch.Tensor  # [num requests] row of each request's last new token
     attention: Any  # the plan of an algorithm in attention.py
 
+    @classmethod
+    def from_rows(cls, rows, last, attention):
+        """rows: [N, 4], with token, position, write_page and write_offset."""
+        # A real copy: columns have gaps between their values, and torch.compile would compile
+        # again for every gap size. contiguous() is not enough, it skips single rows.
+        columns = rows.T.clone(memory_format=torch.contiguous_format)
+        return cls(*columns.unbind(), last, attention)
+
+
+class Span(NamedTuple):
+    """What one request does in a step: its last `new` tokens attend to all `length`.
+
+    To fill up a graph, there can also be requests with no tokens and no pages.
+    """
+
+    new: int
+    length: int  # cached tokens, the new ones included
+    pages: list[int]  # exactly the pages that hold them, in order
+
 
 def apply_rope(x, cos, sin):
     # x: [N, heads, D], cos/sin: [N, 1, D / 2]
@@ -80,9 +99,9 @@ class Attention(nn.Module):
         self.q_heads = cfg.num_attention_heads
         self.kv_heads = cfg.num_key_value_heads
         self.D = cfg.head_dim
-        self.q_proj = nn.Linear(cfg.hidden_size, self.q_heads * self.D, bias=False)
-        self.k_proj = nn.Linear(cfg.hidden_size, self.kv_heads * self.D, bias=False)
-        self.v_proj = nn.Linear(cfg.hidden_size, self.kv_heads * self.D, bias=False)
+        # Q, K and V in one matrix: one large multiplication is faster than three small ones.
+        self.heads = [self.q_heads, self.kv_heads, self.kv_heads]
+        self.qkv_proj = nn.Linear(cfg.hidden_size, sum(self.heads) * self.D, bias=False)
         self.o_proj = nn.Linear(self.q_heads * self.D, cfg.hidden_size, bias=False)
         self.q_norm = nn.RMSNorm(self.D, eps=cfg.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.D, eps=cfg.rms_norm_eps)
@@ -92,22 +111,21 @@ class Attention(nn.Module):
 
         k_pool / v_pool: this layer's pages, [pages, S, kv_heads, D].
         """
-        q = self.q_norm(self.q_proj(x).unflatten(-1, (self.q_heads, self.D)))
-        k = self.k_norm(self.k_proj(x).unflatten(-1, (self.kv_heads, self.D)))
-        k_pool[page, offset] = apply_rope(k, cos, sin)
-        v_pool[page, offset] = self.v_proj(x).unflatten(-1, (self.kv_heads, self.D))
-        return apply_rope(q, cos, sin)
+        q, k, v = self.qkv_proj(x).unflatten(-1, (-1, self.D)).split(self.heads, dim=1)
+        k_pool[page, offset] = apply_rope(self.k_norm(k), cos, sin)
+        v_pool[page, offset] = v
+        return apply_rope(self.q_norm(q), cos, sin)
 
 
 class MLP(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.gate_up_proj = nn.Linear(cfg.hidden_size, 2 * cfg.intermediate_size, bias=False)
         self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+        return self.down_proj(F.silu(gate) * up)
 
 
 class Block(nn.Module):
@@ -153,6 +171,18 @@ COMPILED = (
 )
 
 
+# Our name -> the checkpoint's, in the order that the code above splits them.
+MERGED = {"qkv_proj": ("q_proj", "k_proj", "v_proj"), "gate_up_proj": ("gate_proj", "up_proj")}
+
+
+def merge_projections(weights):
+    for merged, parts in MERGED.items():
+        first = f"{parts[0]}.weight"
+        for prefix in [name.removesuffix(first) for name in weights if name.endswith(first)]:
+            matrices = [weights.pop(f"{prefix}{part}.weight") for part in parts]
+            weights[f"{prefix}{merged}.weight"] = torch.cat(matrices)
+
+
 class Qwen3(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -173,6 +203,7 @@ class Qwen3(nn.Module):
         for file in sorted(path.glob("*.safetensors")):
             weights.update(load_file(file))
         weights = {name.removeprefix("model."): w for name, w in weights.items()}
+        merge_projections(weights)
         if cfg.tie_word_embeddings:
             weights["lm_head.weight"] = weights["embed_tokens.weight"]
 

@@ -8,15 +8,17 @@ import copy
 import functools
 import random
 import shutil
+from collections import Counter
 
 import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from attention import ALGORITHMS, Span, slow_paged_attention
+from attention import ALGORITHMS, slow_paged_attention
 from engine import Engine
-from graphs import round_up
-from model import COMPILED, Config, PagedKVCache, Qwen3
+from graphs import prefill_shape, round_up
+from model import COMPILED, Config, PagedKVCache, Qwen3, Span
+from pages import PagePool
 
 
 @pytest.fixture(scope="module")
@@ -67,12 +69,23 @@ SETTINGS = {
         overlap=True, graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8
     ),
     "compiled": dict(compiled=True),
-    "everything": dict(compiled=True, overlap=True, graphs=True, token_budget=40, max_running=8),
+    "everything": dict(
+        compiled=True, overlap=True, graphs=True, prefix_caching=True, page_size=4, token_budget=40, max_running=8
+    ),
+    "caching": dict(prefix_caching=True, page_size=4),
+    "caching_preemption": dict(prefix_caching=True, page_size=4, num_pages=30, token_budget=16, max_running=8),
+    "caching_overlap_graphs_preemption": dict(
+        prefix_caching=True, overlap=True, graphs=True, page_size=4, num_pages=30, token_budget=16, max_running=8
+    ),
 }
 # On a CPU this runs slow_paged_attention, so it tests the page lists and not the kernel.
 FLASHINFER_SETTINGS = {
     f"flashinfer_{name}": dict(SETTINGS[name], attention="flashinfer")
     for name in ("default", "small_chunks", "graphs", "overlap_graphs_preemption")
+}
+FLASHINFER_SETTINGS |= {
+    f"flashinfer_prefill_graphs_{name}": dict(SETTINGS[name], attention="flashinfer", prefill_graphs=True)
+    for name in ("graphs", "overlap_graphs_preemption", "caching_overlap_graphs_preemption")
 }
 
 
@@ -108,6 +121,9 @@ def check_against_reference(reference, model, name):
         ([rng.randrange(199) for _ in range(rng.choice([1, 2, 7, 16, 17, 33, 60]))], rng.randint(1, 30))
         for _ in range(14)
     ]
+    # Prompts that start like the ones before them.
+    system = [rng.randrange(199) for _ in range(21)]
+    jobs += [(system[: rng.randint(9, 21)] + [rng.randrange(199)] * rng.randint(0, 6), 12) for _ in range(8)]
     engine = Engine(model, **(SETTINGS | FLASHINFER_SETTINGS)[name])
 
     outputs, pending = {}, list(jobs)
@@ -119,8 +135,10 @@ def check_against_reference(reference, model, name):
         for req_id, token, _ in engine.step():
             outputs[req_id].append(token)
 
-        used = [page for req in engine.running for page in req.pages]
-        assert sorted([*used, *engine.free_pages]) == list(range(engine.num_pages))
+        used = Counter(page for req in engine.running for page in req.pages)
+        assert sorted([*used, *engine.pool.free]) == list(range(engine.num_pages))
+        assert all(engine.pool.users[page] == used[page] for page in range(engine.num_pages))
+        assert engine.pool.caching or not used or max(used.values()) == 1
 
     for (prompt, max_tokens), output in zip(jobs, outputs.values()):
         assert output == expected_output(reference, tuple(prompt), max_tokens)
@@ -128,6 +146,8 @@ def check_against_reference(reference, model, name):
         assert engine.num_preemptions > 0
     if engine.graphs:
         assert len(engine.graphs.graphs) > 1  # several shapes, recorded and replayed
+        assert any(N for _, N, _ in engine.graphs.graphs) == ("prefill_graphs" in name)
+    assert (engine.num_cached_tokens > 0) == engine.pool.caching
 
 
 def random_spans(rng, page_size, num_pages, new):
@@ -165,7 +185,7 @@ def check_attention(name, device, dtype, tolerance):
     # Record a plan with one batch, then load others into it.
     for B in (1, 3, 8):
         q = torch.empty(B, 4, 64, device=device, dtype=dtype)
-        plan = algorithm.graph_plan(B, algorithm.graph_key([Span(1, 1, [0] * 5)]))
+        plan = algorithm.graph_plan(B, 0, algorithm.graph_key([Span(1, 1, [0] * 5)]))
 
         def run():
             plan.start()
@@ -188,6 +208,29 @@ def check_attention(name, device, dtype, tolerance):
                 out = run()
             check(out, q, spans)
 
+    if not algorithm.graphs_prefill:
+        return
+    # One graph for up to 8 requests with up to 64 new tokens, in any mix.
+    q = torch.empty(64, 4, 64, device=device, dtype=dtype)
+    plan = algorithm.graph_plan(8, 64, None)
+    empty = Span(0, 0, [])
+    plan.load([Span(64, 64, [0] * 4)] + [empty] * 7)
+    if device == "cuda":
+        for _ in range(2):
+            plan.attend(q, k_pool, v_pool)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = plan.attend(q, k_pool, v_pool)
+    for new in [(1, 1, 7, 33), (64,), (2,), (1,) * 7 + (57,), (16, 17), (30, 1, 5)]:
+        spans = random_spans(rng, 16, 100, new)
+        q.normal_()
+        plan.load(spans + [empty] * (8 - len(new)))
+        if device == "cuda":
+            graph.replay()
+        else:
+            out = plan.attend(q, k_pool, v_pool)
+        check(out[: sum(new)], q[: sum(new)], spans)
+
 
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_attention(name):
@@ -208,7 +251,7 @@ def test_load_does_not_wait_on_gpu(name):
     cfg = Config(199, 48, 96, 1, 4, 2, 64, 1e-6, 1e6, 512, True)
     algorithm = ALGORITHMS[name](cfg, PagedKVCache(cfg, 100, 16, "cuda", torch.bfloat16))
     spans = [Span(1, 20, [i, i + 1]) for i in range(8)]
-    plan = algorithm.graph_plan(8, algorithm.graph_key(spans))
+    plan = algorithm.graph_plan(8, 0, algorithm.graph_key(spans))
     plan.load(spans)  # the first one may set things up
     torch.cuda.synchronize()
     x = torch.ones(8192, 8192, device="cuda")
@@ -266,6 +309,54 @@ def test_round_up():
     assert sorted(set(sizes))[:14] == [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24]
 
 
+def test_prefill_shape():
+    for requests in range(1, 257):
+        for tokens in (requests + 1, requests + 63, 512):
+            B, N = prefill_shape(requests, tokens)
+            assert B >= requests and N >= tokens and N >= B
+    shapes = {prefill_shape(r, t) for r in range(1, 257) for t in range(r + 1, 513)}
+    assert len(shapes) <= 32
+
+
+def test_page_pool():
+    pool = PagePool(4, 2, caching=True)
+    a, b, c = (pool.allocate() for _ in range(3))
+    name = pool.share(b, pool.share(a, pool.ROOT, [1, 2]), [3, 4])
+    assert pool.match([1, 2, 3, 4, 5]) == ([a, b], name)
+    assert pool.match([1, 2, 3, 4])[0] == [a]  # one token has to be left
+    assert pool.match([3, 4, 5])[0] == []  # the same tokens after other ones
+    pool.take([a])
+    pool.release([a, b, c])
+    assert a not in pool.free and pool.match([1, 2, 3, 4, 5])[0] == [a, b]
+    # Pages without cached content go first, then the end of a prefix.
+    assert pool.allocate() == c
+    pool.allocate(), pool.release([a])
+    assert pool.allocate() == b and pool.match([1, 2, 3, 4, 5])[0] == [a]
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_later_requests_reuse_pages(models, overlap):
+    """Of requests that run in the same step, and of answers in earlier requests."""
+    reference, model = models
+    engine = Engine(model, page_size=4, prefix_caching=True, overlap=overlap)
+
+    def ask(prompts, max_tokens):
+        outputs = {engine.add_request(p, max_tokens): [] for p in prompts}
+        while engine.has_work():
+            for req_id, token, _ in engine.step():
+                outputs[req_id].append(token)
+        for prompt, output in zip(prompts, outputs.values()):
+            assert output == expected_output(reference, tuple(prompt), max_tokens)
+        return list(outputs.values())
+
+    system = list(range(20))
+    [answer, _] = ask([system + [50], system + [60]], 9)
+    assert engine.num_cached_tokens == 20
+    # 21 + 9 tokens, of which the last was never an input: 7 full pages
+    ask([system + [50] + answer + [70, 71]], 3)
+    assert engine.num_cached_tokens == 20 + 28
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_stop_token(models, overlap):
     reference, model = models
@@ -278,7 +369,7 @@ def test_stop_token(models, overlap):
     while engine.has_work():
         output += [token for _, token, _ in engine.step()]
     assert output == expected[: expected.index(stop) + 1]
-    assert len(engine.free_pages) == engine.num_pages
+    assert len(engine.pool.free) == engine.num_pages
 
 
 def test_overlap_stops_and_preemptions(models, monkeypatch):
@@ -299,7 +390,7 @@ def test_overlap_stops_and_preemptions(models, monkeypatch):
         stop_ids = set(range(seed, 199, 15))
         engine = Engine(
             model, page_size=2, num_pages=20, token_budget=16, max_running=8,
-            stop_ids=stop_ids, graphs=seed % 2 == 0, overlap=True,
+            stop_ids=stop_ids, graphs=seed % 2 == 0, overlap=True, prefix_caching=seed % 3 == 0,
         )  # fmt: skip
         outputs = {engine.add_request(p, 14): [] for p in prompts}
         while engine.has_work():
@@ -307,7 +398,7 @@ def test_overlap_stops_and_preemptions(models, monkeypatch):
                 outputs[req_id].append(token)
             if engine.in_flight:
                 launched_too_far += any(req.finished for req, _, _ in engine.in_flight.new_tokens)
-        assert sorted(engine.free_pages) == list(range(engine.num_pages))
+        assert sorted(engine.pool.free) == list(range(engine.num_pages))
         for prompt, output in zip(prompts, outputs.values()):
             expected = expected_output(reference, tuple(prompt), 14)
             end = next((i for i, t in enumerate(expected, 1) if t in stop_ids), 14)

@@ -1,15 +1,19 @@
 """The engine: continuous batching, chunked prefill and page management.
 
 Every step():
-    1. admit     move waiting requests into the batch while pages are available
-    2. schedule  all decodes first, then prefill chunks with the leftover token budget
-    3. forward   one packed forward pass for everything scheduled
-    4. update    append new tokens, free the pages of finished requests
+    1. schedule  all decodes first, then prefill chunks with the leftover token budget. While
+                 there is budget left, admit waiting requests, if pages are available
+    2. forward   one packed forward pass for everything scheduled
+    3. update    append new tokens, free the pages of finished requests
 
-With overlap=True, step N + 1 does 1 to 3 before step N does 4. The GPU then always has
+With prefix_caching=True, a request skips the start of its prompt if the pages for it are still
+in the cache, see pages.py. So requests are admitted as late as possible: only when they can
+start right away, and when the requests before them have filled their pages.
+
+With overlap=True, step N + 1 does 1 and 2 before step N does 3. The GPU then always has
 its next step queued, instead of idling while Python prepares it. The catch is that step
-N + 1 is built before anyone has seen the tokens of step N. So 3 appends a placeholder
-(None) to each request that gets a token, and 4 replaces it. If step N + 1 needs that
+N + 1 is built before anyone has seen the tokens of step N. So 2 appends a placeholder
+(None) to each request that gets a token, and 3 replaces it. If step N + 1 needs that
 token as input, it is copied over on the GPU.
 """
 
@@ -18,9 +22,10 @@ from dataclasses import dataclass, field
 
 import torch
 
-from attention import ALGORITHMS, Span
-from graphs import DecodeGraphs, to_device
-from model import Batch, PagedKVCache
+from attention import ALGORITHMS
+from graphs import StepGraphs, to_device
+from model import Batch, PagedKVCache, Span
+from pages import PagePool
 
 
 @dataclass
@@ -32,6 +37,8 @@ class Request:
     generated: int = 0  # placeholders included
     num_computed: int = 0  # tokens whose K/V is already in the cache
     pages: list[int] = field(default_factory=list)
+    num_shared: int = 0  # leading pages that other requests can use too
+    last_shared: int = PagePool.ROOT  # the name of the last one of them, see pages.py
     finished: bool = False
 
     @property
@@ -54,15 +61,17 @@ class Engine:
     def __init__(
         self,
         model,
-        num_pages=2048,
+        num_pages=8192,  # 131,072 tokens, 15 GB with Qwen3-0.6B
         page_size=16,
-        token_budget=512,
-        max_running=64,
+        token_budget=2048,
+        max_running=256,
         stop_ids=(),
         attention="gather",
         graphs=False,
+        prefill_graphs=False,  # for small prefills too. Needs graphs, and FlashInfer
         overlap=False,
         compiled=False,
+        prefix_caching=False,
     ):
         # Every running request may decode in the same step, 1 token each.
         assert max_running <= token_budget
@@ -76,18 +85,20 @@ class Engine:
         self.compiled = compiled
         self.graphs = None
         if graphs:
-            padding = [0, 0, num_pages, 0], Span(new=1, length=1, pages=[num_pages])
-            self.graphs = DecodeGraphs(model, self.cache, self.algorithm, padding, compiled)
+            self.graphs = StepGraphs(
+                model, self.cache, self.algorithm, num_pages, prefill_graphs, compiled
+            )
         self.num_pages = num_pages
         self.page_size = page_size
         self.token_budget = token_budget
         self.max_running = max_running
         self.stop_ids = set(stop_ids)
 
-        self.free_pages = deque(range(num_pages))
+        self.pool = PagePool(num_pages, page_size, prefix_caching)
         self.waiting = deque()
         self.running = []  # oldest first
         self.num_preemptions = 0
+        self.num_cached_tokens = 0  # prompt tokens that prefix caching saved us
         self.next_id = 0
         self.overlap = overlap
         self.in_flight = None  # with overlap: the Step that was launched but not read yet
@@ -123,7 +134,6 @@ class Engine:
 
     def launch(self):
         """Start a forward pass without waiting for it. None if there is nothing to run."""
-        self.admit()
         scheduled = self.schedule()
         if not scheduled:
             return None
@@ -149,22 +159,10 @@ class Engine:
     def pages_for(self, num_tokens):
         return -(-num_tokens // self.page_size)  # ceil division
 
-    def admit(self):
-        """Continuous batching: new requests may join on any step."""
-        while self.waiting and len(self.running) < self.max_running:
-            req = self.waiting[0]
-            need = self.pages_for(len(req.tokens))
-            # Keep one spare page per running request, so that a new request
-            # doesn't immediately force a preemption.
-            if need + len(self.running) > len(self.free_pages):
-                break
-            self.waiting.popleft()
-            req.pages = [self.free_pages.popleft() for _ in range(need)]
-            self.running.append(req)
-
     def schedule(self):
         """Pick (request, number of tokens) pairs. Decodes always come first."""
         scheduled = []
+        preemptions = self.num_preemptions
 
         i = 0
         while i < len(self.running):  # preemption can shrink the list as we go
@@ -178,34 +176,75 @@ class Engine:
         # Chunked prefill: a long prompt only gets what is left of the budget,
         # so it can't stall the requests that are already decoding.
         budget = self.token_budget - len(scheduled)
-        for req in self.running:
-            if req.remaining > 1 and budget > 0:
-                n = min(req.remaining, budget)
-                scheduled.append((req, n))
-                budget -= n
+        prefills = [req for req in self.running if req.remaining > 1]
+        while budget > 0:
+            if prefills:
+                req = prefills.pop(0)
+            # A request that just lost its pages must not take them back right away. Its last
+            # token may also still be unknown.
+            elif self.num_preemptions > preemptions or not (req := self.admit()):
+                break
+            n = min(req.remaining, budget)
+            scheduled.append((req, n))
+            budget -= n
+            # From here on others can use these pages, even in this step: every layer writes
+            # all K/V before its attention reads any.
+            self.share_pages(req, req.num_computed + n)
 
         # Gather and find_unknown_tokens want single tokens first. Decodes already are, but a
         # prefill chunk can be 1 token long too, so sort (stable) to be sure.
         return sorted(scheduled, key=lambda item: item[1] > 1)
 
+    def admit(self):
+        """Continuous batching: a new request may join on any step. None if there is no room."""
+        if not self.waiting or len(self.running) >= self.max_running:
+            return None
+        req = self.waiting[0]
+        cached, name = self.pool.match(req.tokens)
+        unused = sum(self.pool.users[page] == 0 for page in cached)  # these count as free
+        need = self.pages_for(len(req.tokens)) - len(cached)
+        # Keep one spare page per running request, so that a new request
+        # doesn't immediately force a preemption.
+        if need + unused + len(self.running) > len(self.pool.free):
+            return None
+        self.waiting.popleft()
+        self.pool.take(cached)
+        req.pages = cached + [self.pool.allocate() for _ in range(need)]
+        req.num_shared, req.last_shared = len(cached), name
+        req.num_computed = len(cached) * self.page_size
+        self.num_cached_tokens += req.num_computed
+        self.running.append(req)
+        return req
+
+    def share_pages(self, req, num_computed):
+        """Offer the pages that are full after num_computed tokens to other requests."""
+        S = self.page_size
+        while self.pool.caching and (end := (req.num_shared + 1) * S) <= num_computed:
+            tokens = req.tokens[end - S : end]
+            if None in tokens:
+                break  # update calls this again when it is known
+            req.last_shared = self.pool.share(req.pages[req.num_shared], req.last_shared, tokens)
+            req.num_shared += 1
+
     def ensure_page(self, req):
         """Make room for one more token. False if req itself was preempted."""
         if len(req.tokens) <= len(req.pages) * self.page_size:
             return True
-        if not self.free_pages:
+        while not self.pool.free:  # a victim may only have pages that others use too
             # The newest request loses its pages. Requests are visited oldest
             # first, so the victim is never one we already scheduled.
             victim = self.running[-1]
             self.preempt(victim)
             if victim is req:
                 return False
-        req.pages.append(self.free_pages.popleft())
+        req.pages.append(self.pool.allocate())
         return True
 
     def preempt(self, req):
         """Drop the K/V but keep the tokens. They are prefilled again later."""
         self.release(req)
-        req.num_computed = 0
+        req.num_computed = req.num_shared = 0
+        req.last_shared = PagePool.ROOT
         self.waiting.appendleft(req)
         self.num_preemptions += 1
 
@@ -214,7 +253,7 @@ class Engine:
             self.running.remove(req)
         else:
             self.waiting.remove(req)  # preempted while its last token was in flight
-        self.free_pages.extend(req.pages)
+        self.pool.release(req.pages)
         req.pages = []
 
     # ---------------------------------------------------------------- forward
@@ -223,14 +262,14 @@ class Engine:
     def forward(self, scheduled):
         """Returns the next token of every scheduled request, on the GPU."""
         unknown = self.find_unknown_tokens(scheduled)
-        # Prefill chunks come in too many shapes to record. A step with any runs normally.
-        if self.graphs and all(n == 1 for _, n in scheduled):
-            rows = [self.decode_row(req) for req, _ in scheduled]
-            return self.graphs.run(rows, self.spans(scheduled), unknown)
-        batch = self.build_batch(scheduled)
+        rows, last = self.rows(scheduled)
+        spans = self.spans(scheduled)
+        if self.graphs and self.graphs.fits(len(spans), len(rows)):
+            return self.graphs.run(rows, last, spans, unknown)
+        rows = to_device(rows, self.device)
         if unknown:
-            rows, values = unknown
-            batch.tokens[rows] = values
+            rows[unknown[0], 0] = unknown[1]
+        batch = Batch.from_rows(rows, to_device(last, self.device), self.algorithm.plan(spans))
         return self.model(batch, self.cache, self.compiled).argmax(-1)
 
     def find_unknown_tokens(self, scheduled):
@@ -245,10 +284,17 @@ class Engine:
         source = [source[scheduled[i][0].id] for i in rows]
         return to_device(rows, self.device), self.in_flight.on_gpu[to_device(source, self.device)]
 
-    def decode_row(self, req):
-        """One request's input for DecodeGraphs.run."""
-        pos, S = req.num_computed, self.page_size
-        return [req.tokens[pos] or 0, pos, req.pages[pos // S], pos % S]
+    def rows(self, scheduled):
+        """The inputs, one row per new token: [token, position, write_page, write_offset].
+
+        And the row of each request's last token.
+        """
+        S, rows, last = self.page_size, [], []
+        for req, n in scheduled:
+            for pos in range(req.num_computed, req.num_computed + n):
+                rows.append([req.tokens[pos] or 0, pos, req.pages[pos // S], pos % S])  # None -> 0
+            last.append(len(rows) - 1)
+        return rows, last
 
     def spans(self, scheduled):
         """What the attention needs to know about each request."""
@@ -257,29 +303,6 @@ class Engine:
             Span(n, length, req.pages[: self.pages_for(length)])
             for (req, n), length in zip(scheduled, lengths)
         ]
-
-    def build_batch(self, scheduled):
-        S = self.page_size
-        tokens, positions, write_page, write_offset, last = [], [], [], [], []
-        for req, n in scheduled:
-            span = range(req.num_computed, req.num_computed + n)
-            tokens += [token or 0 for token in req.tokens[span.start : span.stop]]  # None -> 0
-            positions += span
-            write_page += [req.pages[p // S] for p in span]
-            write_offset += [p % S for p in span]
-            last.append(len(tokens) - 1)
-
-        def tensor(x):
-            return to_device(x, self.device)
-
-        return Batch(
-            tokens=tensor(tokens),
-            positions=tensor(positions),
-            write_page=tensor(write_page),
-            write_offset=tensor(write_offset),
-            last=tensor(last),
-            attention=self.algorithm.plan(self.spans(scheduled)),
-        )
 
     def update(self, step):
         """Wait for a step's tokens and hand them out."""
@@ -292,6 +315,7 @@ class Engine:
                 continue  # it hit a stop token after this step was launched
             token = next_tokens[row]
             req.tokens[index] = token
+            self.share_pages(req, req.num_computed)
             req.finished = token in self.stop_ids or index + 1 == req.num_prompt + req.max_tokens
             if req.finished:
                 # The next step may still write to these pages. That is fine: whoever

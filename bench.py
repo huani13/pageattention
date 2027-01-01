@@ -105,7 +105,9 @@ def main():
         baseline = None
         for name in args.settings:
             num_pages = sum(-(-(n + args.max_tokens) // 64) for n in lengths) + len(lengths)
-            engine = Engine(model, num_pages=num_pages, page_size=64, **SETTINGS[name])
+            engine = Engine(
+                model, num_pages=num_pages, page_size=64, token_budget=512, max_running=64, **SETTINGS[name]
+            )
             # The first run compiles and records every shape this workload needs. Time the
             # second, on the same engine, because the graphs belong to it.
             start = time.perf_counter()

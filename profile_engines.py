@@ -123,7 +123,7 @@ def time_the_cpu(engine):
         undo.append((owner, name, original))
 
     inner = engine.engine
-    for name in ("step", "launch", "schedule", "forward", "find_unknown_tokens", "spans", "decode_row", "update"):
+    for name in ("step", "launch", "schedule", "forward", "find_unknown_tokens", "spans", "rows", "update"):
         wrap(inner, name, name)
     wrap(inner.graphs, "run", "graphs.run")
     for graph in inner.graphs.graphs.values():
@@ -133,7 +133,7 @@ def time_the_cpu(engine):
     steps = len(times["step"])
     print("\nCPU, ms per step. Indented parts are included in the one above them.")
     for label, depth in [
-        ("step", 0), ("launch", 1), ("schedule", 2), ("forward", 2), ("find_unknown_tokens", 3), ("decode_row", 3),
+        ("step", 0), ("launch", 1), ("schedule", 2), ("forward", 2), ("find_unknown_tokens", 3), ("rows", 3),
         ("spans", 3), ("graphs.run", 3), ("attention.load", 4), ("graphs.replay", 4), ("update", 1),
     ]:  # fmt: skip
         print(f"    {'  ' * depth}{label:<{26 - 2 * depth}}{sum(times[label]) / steps * 1e3:7.3f}")
